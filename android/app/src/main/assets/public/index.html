@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QyraAI 控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">QyraAI</span>
+      <span class="brand-sub">内核控制台</span>
+    </div>
+    <div class="topbar-mid">
+      <div class="segmented" id="mode-switch" role="group" aria-label="审批模式"></div>
+    </div>
+    <div class="topbar-right">
+      <label class="field">
+        <span class="field-label">主机</span>
+        <select id="host-select" class="select"></select>
+      </label>
+      <span class="conn" id="conn-state" data-state="idle">
+        <i class="dot" id="conn-dot" aria-hidden="true"></i>
+        <span id="conn-text">未连接</span>
+      </span>
+      <button type="button" class="btn btn-ghost" id="reconnect">重连</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" hidden>
+    <span id="banner-text"></span>
+    <button type="button" class="btn btn-ghost btn-sm" id="banner-dismiss">知道了</button>
+  </div>
+
+  <main class="layout">
+    <aside class="col col-left">
+      <div class="col-head">
+        <span class="col-title">会话</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="new-session">新建</button>
+      </div>
+      <ul class="session-list" id="session-list"></ul>
+      <div class="col-foot mono" id="session-foot"></div>
+    </aside>
+
+    <section class="col col-chat">
+      <div class="chat-head">
+        <h1 class="chat-title" id="chat-title">未选择会话</h1>
+        <span class="mono chat-meta" id="chat-meta"></span>
+      </div>
+      <div class="stream" id="stream" role="log" aria-live="polite"></div>
+      <form class="composer" id="composer" autocomplete="off">
+        <textarea id="prompt-input" rows="2" placeholder="描述你要做的改动，例如：把首页按钮改成主色"></textarea>
+        <div class="composer-foot">
+          <span class="hint" id="mode-hint"></span>
+          <button type="submit" class="btn btn-primary" id="send">发送</button>
+        </div>
+      </form>
+    </section>
+
+    <aside class="col col-right">
+      <div class="col-head preview-head">
+        <span class="col-title">预览</span>
+        <span class="badge badge-muted" id="phase-badge">IDLE</span>
+        <span class="spacer"></span>
+        <div class="segmented segmented-sm" id="preview-mode" role="group" aria-label="预览交互模式"></div>
+      </div>
+      <div class="preview-frame" id="preview-frame-wrap">
+        <iframe id="preview-frame" title="预览" sandbox="allow-scripts allow-same-origin"></iframe>
+        <div class="empty" id="preview-empty">尚未打开预览。<br />告诉助手"改主色"，批准写入后这里会自动刷新。</div>
+      </div>
+      <div class="artifacts">
+        <div class="col-head">
+          <span class="col-title">产物</span>
+          <span class="spacer"></span>
+          <span class="mono route" id="artifact-root"></span>
+        </div>
+        <ul class="artifact-list" id="artifact-list"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <dialog class="approval" id="approval-modal">
+    <form method="dialog" class="approval-inner" id="approval-form">
+      <div class="approval-head">
+        <span class="badge badge-warn" id="approval-badge">需要你的许可</span>
+        <span class="mono approval-tool" id="approval-tool"></span>
+      </div>
+      <p class="approval-summary" id="approval-summary"></p>
+      <dl class="approval-meta" id="approval-meta"></dl>
+      <div class="approval-actions">
+        <button type="button" class="btn btn-danger" id="approval-deny">拒绝</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" id="approval-prefix">记住该前缀</button>
+        <button type="button" class="btn btn-primary" id="approval-once">允许一次</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

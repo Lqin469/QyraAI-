@@ -1,0 +1,23 @@
+# Android
+android/build/
+android/app/build/
+android/.gradle/
+android/local.properties
+*.apk
+!dist/*.apk
+
+# 运行时数据（会话/事件/产物）
+qyra-fusion/.data/
+qyra-fusion/.data-*/
+qyra-fusion/.data-lead/
+qyra-fusion/node_modules/
+
+# 签名材料（仓库外另有 .signing/）
+.signing/
+*.p12
+*.jks
+keystore.properties
+
+# 系统
+.DS_Store
+Thumbs.db

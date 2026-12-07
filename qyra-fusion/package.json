@@ -1,0 +1,17 @@
+{
+  "name": "qyra-fusion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "QyraAI 内核 + Web 控制台（零第三方依赖）",
+  "bin": {
+    "qyra": "bin/qyra.mjs"
+  },
+  "scripts": {
+    "start": "node bin/qyra.mjs --data ./.data --demo",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
