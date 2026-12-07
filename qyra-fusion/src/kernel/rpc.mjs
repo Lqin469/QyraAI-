@@ -392,6 +392,16 @@ async function startTurnFor(ctx, sessionId, text) {
     });
   };
   const end = async (reason) => {
+    // 先定阶段再收尾：AWAITING_CONFIRM 必须早于 end 帧（与 Kotlin 版顺序一致）
+    if (reason === 'done') {
+      try {
+        if (ctx.preview.get(sessionId).phase === 'GENERATING_UI') {
+          await ctx.preview.setPhase(sessionId, 'AWAITING_CONFIRM', 'turn-done');
+        }
+      } catch {
+        // 阶段冲突不阻塞回合收尾
+      }
+    }
     await ctx.bus.append(sessionId, {
       type: 'end', payload: { reason }, turnId: turnRef.id || undefined,
     });
@@ -421,6 +431,14 @@ async function startTurnFor(ctx, sessionId, text) {
       };
     }
   };
+  // 回合开始即进入 GENERATING_UI（仅从 IDLE 推进，避免覆盖用户已确认的阶段）
+  try {
+    if (ctx.preview.get(sessionId).phase === 'IDLE') {
+      await ctx.preview.setPhase(sessionId, 'GENERATING_UI', 'turn');
+    }
+  } catch {
+    // 阶段冲突不影响回合
+  }
   const turnId = ctx.engine.startTurn({
     session: ctx.sessions.get(sessionId),
     text,

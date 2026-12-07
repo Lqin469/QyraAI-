@@ -101,3 +101,20 @@ export JAVA_HOME=/c/Users/admin/.jdks/jbr-17.0.14        # 必须 JDK17
 
 APK 是**内核 PoC 的宿主**，不是最终产品：不打包 PRoot/Node、不做插件市场/分享/桌宠、不接真实 DSH。
 它证明了「同一套契约可以脱离桌面直接装进手机」，为后续 Flutter/Compose 壳提供可运行的对照实现。
+
+## 8. 补充：阶段机对齐与 UI 实测（同日）
+
+**发现并修复的差异**：桌面 mock 引擎原本**不发** `preview.phase`，控制台阶段徽标一直停在 `IDLE`；而 Kotlin 版按 PRD P0-5 会在回合内推进。已在 `qyra-fusion/src/kernel/rpc.mjs` 补齐：
+
+- 回合开始：`IDLE → GENERATING_UI`（仅从 IDLE 推进，不覆盖用户已确认的阶段）；
+- 回合成功收尾：`GENERATING_UI → AWAITING_CONFIRM`，且**先定阶段再发 `end`**（与 Kotlin 版顺序一致）。
+
+回归：`node --test` 155/155 通过；实测事件流 `seq 2 = IDLE→GENERATING_UI`、`seq 19 = GENERATING_UI→AWAITING_CONFIRM`、`seq 20 = end`。
+
+**UI 实测（同一份 `assets/public` 控制台）**：
+
+1. 首屏：三栏（会话 / 对话 / 预览）、顶部四档模式（ASK 选中）、主机「本机·就绪」、已连接、右栏预览渲染示例项目（主色 `#6b7280`）、产物空态；
+2. 发「把首页按钮改成主色」后：助手逐字流式 → 审批弹层（工具 `fs.write` / 能力 `WRITE_WORKSPACE` / 模式 `ASK` / `path` / content 截断 / `bytes 1217` / 可记住 `fs.write:demo/*`）；
+3. 允许一次后：工具卡「完成 161ms」、产物卡 `demo/index.html 1.2 KB 打开`、预览 iframe 自动刷新为主色 `#2f6fed`。
+
+限制：该环境 CDP 鼠标事件被拒，交互是用 RPC 等价驱动、页面经 SSE 实时更新；WebView 内的触摸穿透（PICK/DRAW）仍未验证。
