@@ -40,6 +40,11 @@
 
 ## 构建
 
+> **首次克隆后先跑一次 `flutter pub get`**（在 `flutter/` 目录）：它会把 `.android/` 重新生成出来，
+> 而 `android/settings.gradle` 依赖其中的 `include_flutter.groovy` 才能把 Flutter module 接进 Gradle。
+> 两个 `local.properties` 不入库，需要填本机路径：`android/local.properties` 的 `sdk.dir`
+> 与 `flutter/.android/local.properties` 的 `flutter.sdk`。
+
 ```bash
 cd android
 unset CODEBUDDY_MCP_CONFIG          # Windows 上环境块超限会让 AAPT2 报假错
