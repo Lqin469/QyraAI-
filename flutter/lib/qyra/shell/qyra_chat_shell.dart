@@ -105,6 +105,20 @@ class QyraHost {
     }
   }
 
+  /// 宿主 → Dart 的模式推送。
+  ///
+  /// 2.2 起模式切换从主界面挪到设置页，操作发生在**宿主**（Compose）侧，
+  /// 因此必须由宿主反向通知 Flutter，否则对话页的配色与预设不会跟着变。
+  void bindModeListener(void Function(QyraMode mode) onMode) {
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'mode' && call.arguments is String) {
+        final id = call.arguments as String;
+        onMode(QyraMode.values.firstWhere((m) => m.id == id, orElse: () => QyraMode.deepSeek));
+      }
+      return null;
+    });
+  }
+
   /// 启动时向宿主拉一次当前模式。
   /// 宿主可能带着 `-e mode aiqyll` 之类的启动参数起来，Flutter 侧必须跟它对齐，
   /// 否则会出现"宿主徽标是 AiQyll、对话页却是 DeepSeek"的割裂。
@@ -162,6 +176,11 @@ class _QyraChatShellState extends State<QyraChatShell> {
   @override
   void initState() {
     super.initState();
+    // 宿主改模式时反向通知（设置页里的切换走这条）。
+    widget.host.bindModeListener((mode) {
+      if (!mounted || mode == _mode) return;
+      setState(() => _mode = mode);
+    });
     // 与宿主对齐初始模式（宿主可能由启动参数指定）。
     widget.host.fetchMode().then((mode) {
       if (!mounted || mode == null || mode == _mode) return;
@@ -174,12 +193,6 @@ class _QyraChatShellState extends State<QyraChatShell> {
     _composer.dispose();
     _scroll.dispose();
     super.dispose();
-  }
-
-  void _switchMode(QyraMode mode) {
-    if (mode == _mode) return;
-    setState(() => _mode = mode);
-    widget.host.setMode(mode);
   }
 
   void _send([String? preset]) {
@@ -240,9 +253,9 @@ class _QyraChatShellState extends State<QyraChatShell> {
               // 手机与平板共用同一容器，平板只是放宽并居中，不再有侧栏/Tab。
               final tablet = isTabletWidth(constraints.maxWidth);
               final maxWidth = tablet ? QyraBrand.maxContentWidth : double.infinity;
+              // 顶栏由宿主（Compose 顶部导航栏）承担，这里不再重复品牌行。
               return Column(
                 children: [
-                  const _TopBar(),
                   Expanded(
                     child: Center(
                       child: ConstrainedBox(
@@ -271,7 +284,6 @@ class _QyraChatShellState extends State<QyraChatShell> {
                       constraints: BoxConstraints(maxWidth: maxWidth),
                       child: _ControlDock(
                         mode: _mode,
-                        onMode: _switchMode,
                         composer: _composer,
                         onSend: _send,
                         onOpenPanel: (p) => widget.host.openPanel(p),
@@ -339,80 +351,6 @@ class _PageBackdrop extends StatelessWidget {
           ),
           Positioned.fill(child: child),
         ],
-      ),
-    );
-  }
-}
-
-/// 顶栏：品牌标识 + 字标 + 会话入口。没有导航栏，也没有返回键——这是根页面。
-class _TopBar extends StatelessWidget {
-  const _TopBar();
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        QyraBrand.gapLg,
-        QyraBrand.gapMd,
-        QyraBrand.gapSm,
-        QyraBrand.gapSm,
-      ),
-      child: Row(
-        children: [
-          const QyraMark(size: 32),
-          const SizedBox(width: QyraBrand.gapMd),
-          const QyraWordmark(size: 18),
-          const Spacer(),
-          _TopIconButton(
-            icon: Icons.forum_outlined,
-            tooltip: '会话',
-            onTap: () => const QyraHost().openPanel('sessions'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TopIconButton extends StatefulWidget {
-  const _TopIconButton({required this.icon, required this.tooltip, required this.onTap});
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-
-  @override
-  State<_TopIconButton> createState() => _TopIconButtonState();
-}
-
-class _TopIconButtonState extends State<_TopIconButton> {
-  var _pressed = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: widget.tooltip,
-      child: AnimatedScale(
-        scale: _pressed ? 0.92 : 1.0,
-        duration: AppMotion.press,
-        curve: AppMotion.glide,
-        child: GestureDetector(
-          onTapDown: (_) => setState(() => _pressed = true),
-          onTapCancel: () => setState(() => _pressed = false),
-          onTapUp: (_) => setState(() => _pressed = false),
-          onTap: widget.onTap,
-          child: SizedBox(
-            // 44dp 触控区（设计规范下限），视觉图标仍是 20dp。
-            width: 44,
-            height: 44,
-            child: Icon(
-              widget.icon,
-              size: 20,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -544,18 +482,20 @@ class _PresetCardState extends State<_PresetCard> {
   }
 }
 
-/// 一体化控制坞：模式段控 + 状态 + 输入 + 功能入口，全部收在同一个玻璃容器里。
+/// 一体化输入容器（2.2）。
+///
+/// 版式变化：**模式切换从主界面移除**，挪到设置页；四个功能入口上移到顶部导航栏与侧边栏。
+/// 容器里只剩两行 —— 当前模式的状态行（只读，点击进设置）+ 输入框与发送键。
+/// 这样输入区只有一个焦点，不再和导航抢注意力。
 class _ControlDock extends StatelessWidget {
   const _ControlDock({
     required this.mode,
-    required this.onMode,
     required this.composer,
     required this.onSend,
     required this.onOpenPanel,
   });
 
   final QyraMode mode;
-  final ValueChanged<QyraMode> onMode;
   final TextEditingController composer;
   final void Function([String? preset]) onSend;
   final ValueChanged<String> onOpenPanel;
@@ -572,18 +512,11 @@ class _ControlDock extends StatelessWidget {
       ),
       child: GlassSurface(
         tier: GlassTier.sheet,
-        padding: const EdgeInsets.fromLTRB(12, 10, 10, 8),
+        padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                _ModeSwitch(mode: mode, onMode: onMode),
-                const SizedBox(width: QyraBrand.gapSm),
-                // 必须可压缩：窄屏 + 等宽字体下 "模式名 · 状态" 会顶破一行。
-                Flexible(child: _StatusPill(mode: mode)),
-              ],
-            ),
+            _StatusRow(mode: mode, onTap: () => onOpenPanel('settings')),
             const SizedBox(height: QyraBrand.gapSm),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -616,37 +549,6 @@ class _ControlDock extends StatelessWidget {
                 _SendButton(gradient: mode.gradient, onTap: onSend),
               ],
             ),
-            const SizedBox(height: QyraBrand.gapXs + 2),
-            Divider(
-              height: 1,
-              thickness: 0.8,
-              color: scheme.outlineVariant.withValues(alpha: 0.5),
-            ),
-            const SizedBox(height: QyraBrand.gapXs + 2),
-            Row(
-              children: [
-                _ActionChip(
-                  icon: Icons.chat_bubble_outline_rounded,
-                  label: '会话',
-                  onTap: () => onOpenPanel('sessions'),
-                ),
-                _ActionChip(
-                  icon: Icons.dashboard_outlined,
-                  label: '工作台',
-                  onTap: () => onOpenPanel('workspace'),
-                ),
-                _ActionChip(
-                  icon: Icons.terminal_rounded,
-                  label: '终端',
-                  onTap: () => onOpenPanel('terminal'),
-                ),
-                _ActionChip(
-                  icon: Icons.settings_outlined,
-                  label: '设置',
-                  onTap: () => onOpenPanel('settings'),
-                ),
-              ],
-            ),
           ],
         ),
       ),
@@ -654,120 +556,46 @@ class _ControlDock extends StatelessWidget {
   }
 }
 
-/// 模式段控：两段，选中段带模式渐变底，指示块用动画滑动。
-class _ModeSwitch extends StatelessWidget {
-  const _ModeSwitch({required this.mode, required this.onMode});
+/// 状态行：模式名 + 真实状态 + 「去设置」暗示。点击跳到设置页的模式分组。
+class _StatusRow extends StatelessWidget {
+  const _StatusRow({required this.mode, required this.onTap});
 
   final QyraMode mode;
-  final ValueChanged<QyraMode> onMode;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    const modes = QyraMode.values;
-
-    // 必须给固定宽度：Row 里的子项是无限宽约束，LayoutBuilder 会拿到 Infinity，
-    // 指示块的 width 也就成了无穷大（真机上直接断言失败）。
-    return SizedBox(
-      width: 156,
-      child: Container(
-      height: 34,
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(999),
-        color: dark ? Colors.white.withValues(alpha: 0.06) : Colors.black.withValues(alpha: 0.04),
-        border: Border.all(width: 0.8, color: scheme.outlineVariant.withValues(alpha: 0.7)),
-      ),
-      child: LayoutBuilder(
-        builder: (context, c) {
-          final segWidth = c.maxWidth / modes.length;
-          return Stack(
-            children: [
-              AnimatedAlign(
-                alignment: mode == modes.first ? Alignment.centerLeft : Alignment.centerRight,
-                duration: AppMotion.emphasized,
-                curve: AppMotion.std,
-                child: AnimatedContainer(
-                  duration: AppMotion.emphasized,
-                  curve: AppMotion.std,
-                  width: segWidth,
-                  height: c.maxHeight,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    gradient: LinearGradient(colors: mode.gradient),
-                  ),
-                ),
-              ),
-              Row(
-                children: [
-                  for (final m in modes)
-                    Expanded(
-                      child: Semantics(
-                        button: true,
-                        selected: m == mode,
-                        label: m.label,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => onMode(m),
-                          child: Center(
-                            child: AnimatedDefaultTextStyle(
-                              duration: AppMotion.quick,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: m == mode ? FontWeight.w600 : FontWeight.w500,
-                                color: m == mode ? Colors.white : scheme.onSurfaceVariant,
-                              ),
-                              child: Text(m.shortLabel),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          );
-        },
-      ),
-      ),
-    );
-  }
-}
-
-/// 状态胶囊：模式名 + 真实状态。颜色只表达"是否可用"，不用绿点伪装。
-class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.mode});
-
-  final QyraMode mode;
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: mode.statusDetail,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 6,
-            height: 6,
-            decoration: const BoxDecoration(color: Color(0xFFF5A524), shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 5),
-          Flexible(
-            child: AnimatedSwitcher(
-              duration: AppMotion.quick,
+    return InkWell(
+      borderRadius: AppShape.radiusSm,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        child: Row(
+          children: [
+            Container(
+              width: 6,
+              height: 6,
+              decoration: const BoxDecoration(color: Color(0xFFF5A524), shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 6),
+            Flexible(
               child: Text(
                 '${mode.shortLabel} · ${mode.status}',
-                key: ValueKey(mode),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.end,
-                style: AppType.monoSmall(color: Theme.of(context).colorScheme.onSurfaceVariant),
+                style: AppType.monoSmall(color: scheme.onSurfaceVariant),
               ),
             ),
-          ),
-        ],
+            const SizedBox(width: 4),
+            Icon(Icons.chevron_right_rounded, size: 14, color: scheme.onSurfaceVariant),
+            const Spacer(),
+            Text(
+              '模式与设置',
+              style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -810,40 +638,6 @@ class _SendButtonState extends State<_SendButton> {
               gradient: LinearGradient(colors: widget.gradient),
             ),
             child: const Icon(Icons.arrow_upward_rounded, size: 20, color: Colors.white),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 功能入口：图标 + 文字，等分一行，触控高度 40。
-class _ActionChip extends StatelessWidget {
-  const _ActionChip({required this.icon, required this.label, required this.onTap});
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Expanded(
-      child: InkWell(
-        borderRadius: AppShape.radiusSm,
-        onTap: onTap,
-        child: SizedBox(
-          height: 40,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 17, color: scheme.onSurfaceVariant),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: TextStyle(fontSize: 10.5, height: 1.1, color: scheme.onSurfaceVariant),
-              ),
-            ],
           ),
         ),
       ),

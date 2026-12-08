@@ -7,18 +7,24 @@
 
 两种模式共用同一套版式与交互动效，只在「色相 / 文案 / 起步预设」三处区分，切换后状态、配色、预设同时联动。
 
-> 当前版本 **2.1.0**。界面已完整成型并可在真机运行，但**两条执行链路都还没有接入真实后端**——应用内所有状态位都如实写着「未接入 / 未接管」，没有伪装的运行态。
+> 当前版本 **2.2.0**。界面已完整成型并可在真机运行，但**两条执行链路都还没有接入真实后端**——应用内所有状态位都如实写着「未接入 / 未接管」，没有伪装的运行态。
 
 ## 界面
 
-单一容器（无底部 Tab）：模式段控与状态、输入框、四个功能入口都收在同一个玻璃容器里；工作台 / 终端 / 设置 / 会话是覆盖页，返回键可退。
+**顶部统一导航栏 + 侧边栏**，没有底部 Tab：
 
-| 内置 DeepSeek | AiQyll |
+- 顶部两级：身份行（菜单 / 字标 / 设置）+ 四个 Tab（对话 · 工作台 · 终端 · 会话），选中色跟随当前模式；
+- 侧边栏：手机是抽屉，平板常驻，分「主要」「配置」两组；
+- 底部只有一个玻璃输入容器：只读状态行（点击进设置）+ 输入框 + 发送键；
+- **模式切换在设置页**（「运行模式」单选），主界面不再放开关。
+
+| 手机首页 | 侧边栏抽屉 |
 |---|---|
-| ![deepseek](docs/shots/v21-chat-deepseek.png) | ![aiqyll](docs/shots/v21-chat-aiqyll.png) |
+| ![chat](docs/shots/v22-chat.png) | ![drawer](docs/shots/v22-drawer.png) |
 
-平板同一容器限宽居中，不加侧栏：`docs/shots/v21-tablet-chat.png`。
-覆盖页示例：`docs/shots/v21-panel-terminal.png`、`docs/shots/v21-panel-workspace.png`。
+| 设置（运行模式） | 平板（侧栏常驻） |
+|---|---|
+| ![settings](docs/shots/v22-settings.png) | ![tablet](docs/shots/v22-tablet.png) |
 
 ## 架构
 
@@ -63,8 +69,10 @@ cd flutter && flutter test test/qyra_shell_layout_test.dart
 启动参数（自动化截图与深链入口）：
 
 ```bash
-adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e panel terminal
-#   mode = deepseek | aiqyll      panel = sessions | workspace | terminal | settings
+adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e tab terminal
+#   mode  = deepseek | aiqyll
+#   tab   = chat | workspace | terminal | sessions
+#   panel = settings（打开设置覆盖页）
 ```
 
 ## 目录
@@ -82,7 +90,7 @@ adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e panel terminal
 
 | 能力 | 状态 |
 |---|---|
-| 单一容器 UI、双模式联动、覆盖页导航、双向通道 | 已完成 |
+| 顶部导航栏、侧边栏、设置覆盖页、双模式联动、双向通道 | 已完成 |
 | 内置 DeepSeek 引擎 | 未接入 |
 | Alpine 容器 / 真实终端 / 远程 SSH | 未接管 |
 | 平板真机、TalkBack、200% 字号 | 未验证 |
