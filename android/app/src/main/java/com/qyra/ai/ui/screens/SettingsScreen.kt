@@ -1,0 +1,214 @@
+package com.qyra.ai.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.qyra.ai.ui.components.QyraBrandMark
+import com.qyra.ai.ui.components.QyraCard
+import com.qyra.ai.ui.components.QyraKeyValue
+import com.qyra.ai.ui.QyraMode
+import com.qyra.ai.ui.components.QyraStatusPill
+import com.qyra.ai.ui.theme.MonoFont
+import com.qyra.ai.ui.theme.QyraTokens
+
+/**
+ * 设置页。
+ *
+ * 首版只放"现在就能生效"的项：外观三态。其余能力（引擎、容器、远程主机、
+ * 权限、动效档位）随对应模块接入后再出现 —— 不放点了没反应的假开关。
+ */
+@Composable
+fun SettingsScreen(
+    dark: Boolean,
+    themeMode: Int,
+    onThemeModeChange: (Int) -> Unit,
+    mode: QyraMode,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = QyraTokens.GapLg, vertical = QyraTokens.GapSm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "当前模式：${mode.label}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            QyraStatusPill("v2.1.0", QyraTokens.Ok, mono = true)
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = QyraTokens.GapLg),
+            verticalArrangement = Arrangement.spacedBy(QyraTokens.GapMd),
+        ) {
+            QyraCard {
+                Text(
+                    text = "外观",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(QyraTokens.GapMd))
+                Row(horizontalArrangement = Arrangement.spacedBy(QyraTokens.GapSm)) {
+                    ThemeChoice("跟随系统", 0, themeMode, onThemeModeChange, Modifier.weight(1f))
+                    ThemeChoice("深色", 1, themeMode, onThemeModeChange, Modifier.weight(1f))
+                    ThemeChoice("浅色", 2, themeMode, onThemeModeChange, Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(QyraTokens.GapSm))
+                Text(
+                    text = "对话页的玻璃材质会随深浅色自动切换明暗，不需要单独设置。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            QyraCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    QyraBrandMark(size = 52.dp)
+                    Spacer(Modifier.width(QyraTokens.GapMd))
+                    Column {
+                        Text(
+                            text = "QyraAI",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "手机上的 AI 开发工作站",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(QyraTokens.GapMd))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), thickness = 0.8.dp)
+                Spacer(Modifier.height(QyraTokens.GapSm))
+                QyraKeyValue("版本", "2.1.0 (3)")
+                QyraKeyValue("当前模式", mode.label + " · " + mode.status)
+                QyraKeyValue("内核契约", "qyra-contract/1")
+                QyraKeyValue("Flutter 引擎", "add-to-app / 单引擎")
+            }
+
+            QyraCard {
+                Text(
+                    text = "开源与来源",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(QyraTokens.GapSm))
+                Text(
+                    text = "本应用由两个上游项目合并重构：dsh-Go（AGPL-3.0，提供 Dart UI 骨架、动效与材质系统）"
+                        + "与 AiCode / 13-Qyaill（GPL-3.0，提供 Android 原生容器与终端能力）。"
+                        + "合并后的整体以 AGPL-3.0 发布，修改与分发需保留同样的许可与来源声明。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(QyraTokens.GapMd))
+                Row(horizontalArrangement = Arrangement.spacedBy(QyraTokens.GapSm)) {
+                    QyraStatusPill("AGPL-3.0", QyraTokens.Cyan, mono = true)
+                    QyraStatusPill("dsh-Go", QyraTokens.Seed, mono = true)
+                    QyraStatusPill("AiCode", QyraTokens.Seed, mono = true)
+                }
+            }
+
+            QyraCard {
+                Text(
+                    text = "当前版本的能力边界",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(QyraTokens.GapSm))
+                listOf(
+                    "已完成 · 自适应外壳（手机底部导航 / 平板侧栏）",
+                    "已完成 · 对话页玻璃材质与动效（本地演示数据）",
+                    "未接入 · DSH 引擎、容器、终端、远程主机",
+                ).forEach { line ->
+                    Text(
+                        text = line,
+                        fontFamily = MonoFont,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(QyraTokens.GapXl))
+        }
+    }
+}
+
+@Composable
+private fun ThemeChoice(
+    label: String,
+    value: Int,
+    current: Int,
+    onPick: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val active = current == value
+    Surface(
+        modifier = modifier
+            .height(42.dp)
+            .clickable { onPick(value) },
+        shape = RoundedCornerShape(QyraTokens.RadiusSm),
+        color = if (active) {
+            androidx.compose.ui.graphics.Color.Transparent
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        },
+        border = BorderStroke(
+            0.8.dp,
+            if (active) QyraTokens.Cyan.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (active) {
+                        Modifier.background(QyraTokens.Gradient)
+                    } else {
+                        Modifier
+                    },
+                ),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}

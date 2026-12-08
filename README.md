@@ -1,0 +1,90 @@
+# QyraAI
+
+手机与平板上的 AI 开发工作站：**一个对话页 + 一个执行容器**，两种运行模式。
+
+- **内置 DeepSeek 模式** —— 不落地容器，直接与内置引擎对话；
+- **AiQyll 模式** —— 交给容器 / 终端 / 远程主机执行。
+
+两种模式共用同一套版式与交互动效，只在「色相 / 文案 / 起步预设」三处区分，切换后状态、配色、预设同时联动。
+
+> 当前版本 **2.1.0**。界面已完整成型并可在真机运行，但**两条执行链路都还没有接入真实后端**——应用内所有状态位都如实写着「未接入 / 未接管」，没有伪装的运行态。
+
+## 界面
+
+单一容器（无底部 Tab）：模式段控与状态、输入框、四个功能入口都收在同一个玻璃容器里；工作台 / 终端 / 设置 / 会话是覆盖页，返回键可退。
+
+| 内置 DeepSeek | AiQyll |
+|---|---|
+| ![deepseek](docs/shots/v21-chat-deepseek.png) | ![aiqyll](docs/shots/v21-chat-aiqyll.png) |
+
+平板同一容器限宽居中，不加侧栏：`docs/shots/v21-tablet-chat.png`。
+覆盖页示例：`docs/shots/v21-panel-terminal.png`、`docs/shots/v21-panel-workspace.png`。
+
+## 架构
+
+```
+┌────────── Android App（单 Activity）──────────┐
+│ Kotlin / Compose 外壳                          │
+│   QyraRoot：根页面 + 覆盖页（QyraPanel）        │
+│   MethodChannel "qyra/host"  ←→  Flutter        │
+│ ┌────────────────────────────────────────────┐ │
+│ │ Flutter 引擎（add-to-app，texture 渲染）      │ │
+│ │   lib/qyra/  新 UI（品牌令牌 / 控制坞 / 双模式）│ │
+│ │   lib/       dsh-Go 全量 Dart（待接引擎）      │ │
+│ └────────────────────────────────────────────┘ │
+└────────────────────────────────────────────────┘
+```
+
+- 构建栈：Gradle 9.3.1 · AGP 9.1.0 · Kotlin 2.4.0 · compileSdk/targetSdk 36 · minSdk 26 · Flutter 3.51
+- 通道契约：Dart → 宿主 `openPanel(panel)` / `setMode(mode)`；宿主 → Dart `getMode`
+
+## 构建
+
+```bash
+cd android
+unset CODEBUDDY_MCP_CONFIG          # Windows 上环境块超限会让 AAPT2 报假错
+export JAVA_HOME=<JDK 17>
+export ANDROID_HOME=<Android SDK>
+./gradlew :app:assembleDebug        # 调试包
+./gradlew :app:assembleRelease      # 分发包（debug keystore 签名，非上架包）
+```
+
+Flutter 侧单测（5 条，覆盖布局 / 模式联动 / 通道契约）：
+
+```bash
+cd flutter && flutter test test/qyra_shell_layout_test.dart
+```
+
+启动参数（自动化截图与深链入口）：
+
+```bash
+adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e panel terminal
+#   mode = deepseek | aiqyll      panel = sessions | workspace | terminal | settings
+```
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `android/` | Kotlin/Compose 外壳（Gradle 根工程，包名 `com.qyra.ai`） |
+| `flutter/lib/qyra/` | **本项目的 UI**（品牌令牌、控制坞、双模式、覆盖页入口） |
+| `flutter/lib/`、`flutter/assets/` | 上游 dsh-Go 的 Dart 源码与素材（原样保留） |
+| `packages/` | `dsh_client` / `dsh_remote` / `dsh_tavern` / `dartssh2` |
+| `开发文档/` | 开发日志、功能日志、开发过程恢复、UI 设计规范 |
+| `docs/` | 方案与审查报告、实机截图 |
+
+## 状态
+
+| 能力 | 状态 |
+|---|---|
+| 单一容器 UI、双模式联动、覆盖页导航、双向通道 | 已完成 |
+| 内置 DeepSeek 引擎 | 未接入 |
+| Alpine 容器 / 真实终端 / 远程 SSH | 未接管 |
+| 平板真机、TalkBack、200% 字号 | 未验证 |
+
+详细台账见 `开发文档/功能日志.md` 与 `开发文档/开发过程恢复.md`。
+
+## 许可
+
+**AGPL-3.0**。本项目合并了两个上游：dsh-Go（AGPL-3.0）与 AiCode / 13-Qyaill（GPL-3.0），
+GPL-3.0 → AGPL-3.0 单向兼容。来源与未使用项见 [`NOTICE.md`](NOTICE.md)。

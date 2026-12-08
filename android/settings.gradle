@@ -1,0 +1,60 @@
+pluginManagement {
+    // Flutter SDK 路径来自 local.properties（与本机安装位置绑定，不进版本库）。
+    def flutterSdkPath = {
+        def props = new Properties()
+        def f = file("local.properties")
+        if (!f.exists()) return null
+        f.withInputStream { props.load(it) }
+        return props.getProperty("flutter.sdk")
+    }()
+    if (flutterSdkPath != null) {
+        // 让 dev.flutter.flutter-gradle-plugin / flutter-plugin-loader 可被解析。
+        includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
+    }
+
+    repositories {
+        maven { url = uri("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/") }
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    // 关键：没有它，每个 flutter 插件子工程（shared_preferences_android 等）
+    // 都不会被注入 FlutterExtension，脚本里的 flutter.compileSdkVersion 直接
+    // 报 "Unresolved reference: compileSdkVersion"。
+    id "dev.flutter.flutter-plugin-loader" version "1.0.0"
+
+    // 全套版本必须与本机 Flutter 3.51(master) 的编译目标对齐：
+    // flutter_tools/gradle 是按 AGP 9 编的，强行降到 8.x 会报
+    // "Could not generate a decorated class ... com/android/builder/model/BuildType"。
+    // 这组值取自 dsh-Go 自己的 app/android（同版本 Flutter 已验证可构建）。
+    id "com.android.application" version "9.1.0" apply false
+    id "com.android.library" version "9.1.0" apply false
+    id "org.jetbrains.kotlin.android" version "2.4.0" apply false
+    id "org.jetbrains.kotlin.plugin.compose" version "2.4.0" apply false
+}
+
+dependencyResolutionManagement {
+    // 不能用 FAIL_ON_PROJECT_REPOS：Flutter 的 gradle 插件会往 :flutter 子工程注入
+    // 自己的 maven 仓库，一旦禁止会直接抛 "repository was added by plugin"。
+    // 也不能用 PREFER_PROJECT：那样 settings 里的仓库会被子工程覆盖，androidx 全部解析失败。
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        maven { url = uri("https://storage.flutter-io.cn/download.flutter.io") }
+        maven { url = uri("https://jitpack.io") }
+        maven { url = uri("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/") }
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "QyraAI"
+include ':app'
+
+// dsh-Go 的 Dart UI 以 add-to-app 源码子工程方式接入（include ":flutter"）。
+// setBinding 只有 Groovy settings 脚本提供，因此本文件必须保持 .gradle 后缀
+// （app/ 等模块仍可用 build.gradle.kts）。
+setBinding(new Binding([gradle: this]))
+evaluate(new File(settingsDir, '../flutter/.android/include_flutter.groovy'))
