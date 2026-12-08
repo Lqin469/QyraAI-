@@ -36,12 +36,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -58,10 +60,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.components.QyraBrandMark
+import com.qyra.ai.ui.config.QyraConfig
+import com.qyra.ai.ui.screens.ConfigPanelOverlay
 import com.qyra.ai.ui.screens.SessionsScreen
 import com.qyra.ai.ui.screens.SettingsScreen
 import com.qyra.ai.ui.screens.TerminalScreen
@@ -89,7 +97,12 @@ enum class QyraTab(val id: String, val label: String, val icon: ImageVector) {
     }
 }
 
-/** 运行模式（与 Flutter 侧 QyraMode 同 id）。2.2 起只在设置页里切换。 */
+/**
+ * 运行模式（与 Flutter 侧 QyraMode 同 id）。
+ *
+ * 2.3 起在「模型与参数」面板里切换：切换后立刻通知 Flutter 换配色，
+ * 并由宿主写入本机配置，重启后保持上次的选择。
+ */
 enum class QyraMode(val id: String, val label: String, val status: String, val detail: String) {
     DeepSeek("deepseek", "内置 DeepSeek", "未接入", "不落地容器，模型与推理都在应用内置引擎里"),
     AiQyll("aiqyll", "AiQyll", "未接管", "交给 Alpine 容器、终端或远程主机执行");
@@ -106,13 +119,29 @@ enum class QyraMode(val id: String, val label: String, val status: String, val d
 }
 
 /**
- * 应用根（2.2 导航重构）。
+ * 覆盖层面板（2.3）。
  *
- * 结构：**顶部统一导航栏 + 侧边栏 + 内容区 + 设置覆盖页**。
+ * 2.2 只有一个布尔 `settingsOpen`，2.3 起有两个面板：`Config`（模型与参数）与
+ * `Settings`（外观 / 关于）。用一个可空的枚举而不是两个布尔，能保证**同时只有一个
+ * 面板打开**这个不变量由类型本身兜住，不会出现两层遮罩叠在一起。
+ */
+enum class QyraPanel(val id: String) {
+    Config("config"),
+    Settings("settings");
+
+    companion object {
+        fun fromId(id: String?): QyraPanel? = entries.firstOrNull { it.id == id }
+    }
+}
+
+/**
+ * 应用根（2.3 导航重构）。
+ *
+ * 结构：**顶部统一导航栏 + 侧边栏 + 内容区 + 两个覆盖面板**。
  * · 手机：侧边栏是抽屉（菜单按钮 / 左缘滑出），顶部导航栏承担 Tab 切换；
  * · 平板：侧边栏常驻 264dp，顶部导航栏仍保留（分组入口与设置都可达）。
  *
- * 设置不再是一个 Tab，而是覆盖页 —— 顶部右上的齿轮与侧边栏「设置」都能打开，
+ * 面板不是 Tab —— 顶部右上的齿轮、侧边栏「配置」组、对话页状态行三处都能打开，
  * 保证响应式两档下入口都可用。
  */
 @Composable
@@ -123,16 +152,19 @@ fun QyraRoot(
     onThemeModeChange: (Int) -> Unit,
     tab: QyraTab,
     onTabChange: (QyraTab) -> Unit,
-    settingsOpen: Boolean,
-    onSettingsOpenChange: (Boolean) -> Unit,
+    panel: QyraPanel?,
+    onPanelChange: (QyraPanel?) -> Unit,
     mode: QyraMode,
     onModeChange: (QyraMode) -> Unit,
+    config: QyraConfig,
+    onConfigSave: (QyraConfig) -> Unit,
 ) {
     var drawerOpen by remember { mutableStateOf(false) }
 
-    // 返回键优先级：设置页 → 侧边栏 → 交给系统（退出）。
-    BackHandler(enabled = settingsOpen) { onSettingsOpenChange(false) }
-    BackHandler(enabled = !settingsOpen && drawerOpen) { drawerOpen = false }
+    // 返回键优先级：面板 → 侧边栏 → 交给系统（退出）。面板必须优先，否则在面板里
+    // 按返回会直接退出应用，参数还没保存就丢了。
+    BackHandler(enabled = panel != null) { onPanelChange(null) }
+    BackHandler(enabled = panel == null && drawerOpen) { drawerOpen = false }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -147,8 +179,11 @@ fun QyraRoot(
                 Sidebar(
                     tab = tab,
                     mode = mode,
+                    // 侧栏底部的「模型与参数」快捷入口要显示当前模型名，直接透传已保存的配置。
+                    modelName = config.model,
                     onTab = onTabChange,
-                    onSettings = { onSettingsOpenChange(true) },
+                    onConfig = { onPanelChange(QyraPanel.Config) },
+                    onSettings = { onPanelChange(QyraPanel.Settings) },
                     modifier = Modifier
                         .width(264.dp)
                         .fillMaxHeight(),
@@ -163,7 +198,8 @@ fun QyraRoot(
                     tablet = tablet,
                     onTab = onTabChange,
                     onMenu = { drawerOpen = true },
-                    onSettings = { onSettingsOpenChange(true) },
+                    // 齿轮直接进「模型与参数」：它才是高频调整的那个，设置页是低频的。
+                    onConfig = { onPanelChange(QyraPanel.Config) },
                 )
                 TabContent(
                     engine = engine,
@@ -196,13 +232,18 @@ fun QyraRoot(
                 Sidebar(
                     tab = tab,
                     mode = mode,
+                    modelName = config.model,
                     onTab = {
                         onTabChange(it)
                         drawerOpen = false
                     },
+                    onConfig = {
+                        drawerOpen = false
+                        onPanelChange(QyraPanel.Config)
+                    },
                     onSettings = {
                         drawerOpen = false
-                        onSettingsOpenChange(true)
+                        onPanelChange(QyraPanel.Settings)
                     },
                     modifier = Modifier
                         .width(280.dp)
@@ -214,7 +255,7 @@ fun QyraRoot(
 
         // 设置覆盖页：盖住导航与内容，返回箭头/返回键关闭。
         AnimatedContent(
-            targetState = settingsOpen,
+            targetState = panel == QyraPanel.Settings,
             transitionSpec = {
                 (fadeIn(tween(QyraTokens.StandardMs)) +
                     slideInVertically(tween(QyraTokens.EmphasizedMs)) { it / 14 })
@@ -234,26 +275,40 @@ fun QyraRoot(
                             .fillMaxSize()
                             .windowInsetsPadding(WindowInsets.statusBars),
                     ) {
-                        SettingsHeader(mode = mode, onClose = { onSettingsOpenChange(false) })
+                        SettingsHeader(mode = mode, onClose = { onPanelChange(null) })
                         SettingsScreen(
                             dark = dark,
                             themeMode = themeMode,
                             onThemeModeChange = onThemeModeChange,
+                            // 模式切换已搬到「模型与参数」面板，设置页只显示当前值。
                             mode = mode,
-                            onModeChange = onModeChange,
                         )
                     }
                 }
             }
         }
+
+        // 模型与参数面板：手机半屏抽屉 / 平板右侧侧栏（形态由 ConfigPanelOverlay 内部按 tablet 分档）。
+        ConfigPanelOverlay(
+            visible = panel == QyraPanel.Config,
+            tablet = tablet,
+            mode = mode,
+            config = config,
+            onModeChange = onModeChange,
+            onSave = onConfigSave,
+            onClose = { onPanelChange(null) },
+        )
     }
 }
 
 /**
- * 顶部统一导航栏：一行是「菜单 + 字标 + 设置」，一行是 Tab 标签。
+ * 顶部统一导航栏：一行是「菜单 + 字标 + 参数」，一行是 Tab 标签。
  *
  * 分两行的原因：手机 360dp 宽下把菜单、四个 Tab、设置塞进一行会挤成一坨；
  * 分成"身份/全局操作"与"页面切换"两层，层级更清楚，也和 dsh-Go 的顶栏一致。
+ *
+ * 2.3：右上角从"设置"改成"模型与参数"（同一个齿轮图标）。高频调整的是模型与
+ * 采样参数，设置页（外观 / 关于）是低频的，降级到侧边栏入口。
  */
 @Composable
 private fun TopNavBar(
@@ -262,7 +317,7 @@ private fun TopNavBar(
     tablet: Boolean,
     onTab: (QyraTab) -> Unit,
     onMenu: () -> Unit,
-    onSettings: () -> Unit,
+    onConfig: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -285,7 +340,7 @@ private fun TopNavBar(
             Spacer(Modifier.width(QyraTokens.GapSm))
             BrandWordmark()
             Spacer(Modifier.weight(1f))
-            TopIconButton(Icons.Rounded.Settings, "设置", onSettings)
+            TopIconButton(Icons.Rounded.Settings, "模型与参数", onConfig)
         }
 
         // Tab 行：选中项带品牌渐变底；窄屏下等分，不截断。
@@ -337,23 +392,28 @@ private fun TabPill(
             .background(bg)
             .clickable(onClick = onClick)
             // 横向内边距必须在：手机靠 weight 撑开，平板按内容宽时全靠它撑出胶囊形。
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            // 8dp 而不是 12：360dp 宽（wm density 480）下四个 Tab 等分，每个只剩 81dp，
+            // 12dp 会把「工作台」挤成「工作」（BUG-02）。
+            .padding(horizontal = 8.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = tab.icon,
             contentDescription = null,
-            modifier = Modifier.size(15.dp),
+            modifier = Modifier.size(14.dp),
             tint = if (selected) Color.White else scheme.onSurfaceVariant,
         )
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(4.dp))
         Text(
             text = tab.label,
             fontSize = 12.5.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = if (selected) Color.White else scheme.onSurfaceVariant,
             maxLines = 1,
+            // 兜底：万一将来加第五个 Tab 或语言变长，宁可省略也不要截半个字。
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -361,14 +421,19 @@ private fun TabPill(
 /**
  * 侧边栏：分组承载主要入口。
  *
- * 刻意只分两档 —— 「主要」放四个 Tab，「配置」放设置与关于。
+ * 刻意只分两档 —— 「主要」放四个 Tab，「配置」放设置 / 关于。
  * 组再多就变成菜单树，和"手机上一屏能看完"的目标冲突。
+ *
+ * 2.3： 「模型与参数」从「配置」组里搬到最底部的快捷卡（贴着自己的当前模型名），
+ * 组内只剩低频的「设置」「关于与来源」；高频调整的动作放在拇指自然落点附近。
  */
 @Composable
 private fun Sidebar(
     tab: QyraTab,
     mode: QyraMode,
+    modelName: String,
     onTab: (QyraTab) -> Unit,
+    onConfig: () -> Unit,
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
     /** 手机抽屉用近乎不透明底（否则会与底下顶栏的字标透叠），平板常驻侧栏保留一点透感。 */
@@ -424,7 +489,12 @@ private fun Sidebar(
 
             Spacer(Modifier.weight(1f))
 
-            // 底部：当前模式的只读徽标。切换入口在设置页，这里只做状态告知。
+            // 底部高频入口：贴着自己当前的模型名，一眼能看出"现在用的是哪个"。
+            // 放在 Spacer 之后、模式徽标之前 —— 拇指落在屏幕下方时不用抬手。
+            SidebarConfigShortcut(mode = mode, modelName = modelName, onClick = onConfig)
+            Spacer(Modifier.height(QyraTokens.GapSm))
+
+            // 底部：当前模式的只读徽标。切换入口在「模型与参数」面板里，这里只做状态告知。
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -445,6 +515,71 @@ private fun Sidebar(
                     maxLines = 1,
                 )
             }
+        }
+    }
+}
+
+/**
+ * 侧栏底部的「模型与参数」快捷卡。
+ *
+ * 不是 [SidebarItem] 的一种：它要展示**当前值**（模型名），是"状态 + 入口"的合体，
+ * 而 SidebarItem 是纯导航项。做成整宽卡片 + 右箭头，也和上面的分组列表区分开层级。
+ * 无障碍上它是一颗按钮，读屏一次读完整句（"模型与参数，当前 xxx"），
+ * 不能让读屏把两行字拆成两个可聚焦元素。
+ */
+@Composable
+private fun SidebarConfigShortcut(mode: QyraMode, modelName: String, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(QyraTokens.RadiusSm),
+        color = scheme.surfaceVariant.copy(alpha = 0.5f),
+        border = androidx.compose.foundation.BorderStroke(0.8.dp, scheme.outline),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    onClickLabel = "打开模型与参数",
+                    role = Role.Button,
+                    onClick = onClick,
+                )
+                .semantics(mergeDescendants = true) {
+                    contentDescription = "模型与参数，当前 $modelName"
+                }
+                .padding(horizontal = QyraTokens.GapMd, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Tune,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                // 用模式渐变的尾色：与顶栏、对话气泡上的强调色同源，不做第五种颜色。
+                tint = mode.colors.last(),
+            )
+            Spacer(Modifier.width(QyraTokens.GapMd))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "模型与参数",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = scheme.onSurface,
+                    maxLines = 1,
+                )
+                Text(
+                    text = modelName,
+                    fontSize = 10.5.sp,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = scheme.onSurfaceVariant,
+            )
         }
     }
 }

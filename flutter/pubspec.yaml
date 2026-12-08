@@ -23,6 +23,9 @@ dependencies:
   # 主题层会经由 feel/（声音与触感）和 local_paths 间接引用，属可达子图，必须声明。
   path_provider: ^2.1.6
   shared_preferences: ^2.5.6
+  # 多模态输入：相册多选 + 拍照。image_picker 在 Android 上走系统 Photo Picker /
+  # 相机 Intent，不需要额外声明存储与相机权限（除非宿主自行接管相机）。
+  image_picker: ^1.1.2
 
 dev_dependencies:
   flutter_test:

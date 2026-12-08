@@ -34,5 +34,11 @@ _ref/
 Thumbs.db
 *.log
 
+# ── 临时测试证据 ──
+# qa*.png 是单轮调试/取色用的临时截图，r*.xml 是 uiautomator 的界面转储
+# （按规范「下次测试删上次截图」），都不入库；只保留 README 引用的 v2x-*.png。
+docs/shots/qa*.png
+docs/shots/*.xml
+
 # 说明：docs/shots/ 里的截图是交付证据，保留入库（约 3 MB）。
 # 说明：flutter/lib、flutter/assets、packages/ 是上游源码与素材，必须入库，否则无法构建。

@@ -4,30 +4,24 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -43,8 +37,10 @@ import com.qyra.ai.ui.theme.QyraTokens
 /**
  * 设置页。
  *
- * 首版只放"现在就能生效"的项：外观三态。其余能力（引擎、容器、远程主机、
- * 权限、动效档位）随对应模块接入后再出现 —— 不放点了没反应的假开关。
+ * 2.3 起只保留"外观 / 关于 / 来源 / 能力边界"这类**一次性、低频**的项：
+ * 「运行模式」与「模型与参数」都搬到了「模型与参数」面板（顶部齿轮、侧栏入口、
+ * 对话页状态行三处可达），因为它们是同一个心智模型（"这台设备怎么跑模型"），
+ * 且切换后需要立刻看到对话页的配色变化 —— 放在半屏面板里比藏在设置深处更快。
  */
 @Composable
 fun SettingsScreen(
@@ -52,7 +48,6 @@ fun SettingsScreen(
     themeMode: Int,
     onThemeModeChange: (Int) -> Unit,
     mode: QyraMode,
-    onModeChange: (QyraMode) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -62,30 +57,6 @@ fun SettingsScreen(
                 .padding(horizontal = QyraTokens.GapLg),
             verticalArrangement = Arrangement.spacedBy(QyraTokens.GapMd),
         ) {
-            QyraCard {
-                Text(
-                    text = "运行模式",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Spacer(Modifier.height(QyraTokens.GapSm))
-                QyraMode.entries.forEach { m ->
-                    ModeOption(
-                        mode = m,
-                        selected = m == mode,
-                        onSelect = { onModeChange(m) },
-                    )
-                    if (m != QyraMode.entries.last()) Spacer(Modifier.height(QyraTokens.GapSm))
-                }
-                Spacer(Modifier.height(QyraTokens.GapSm))
-                Text(
-                    text = "两种模式共用同一套版式与动效，只切换执行链路、配色与起步预设。"
-                        + "切换后对话页会立刻跟着变，不需要重启。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
             QyraCard {
                 Text(
                     text = "外观",
@@ -127,7 +98,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(QyraTokens.GapMd))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), thickness = 0.8.dp)
                 Spacer(Modifier.height(QyraTokens.GapSm))
-                QyraKeyValue("版本", "2.2.0 (4)")
+                QyraKeyValue("版本", "2.3.0 (5)")
                 QyraKeyValue("当前模式", mode.label + " · " + mode.status)
                 QyraKeyValue("内核契约", "qyra-contract/1")
                 QyraKeyValue("Flutter 引擎", "add-to-app / 单引擎")
@@ -163,7 +134,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(QyraTokens.GapSm))
                 listOf(
-                    "已完成 · 自适应外壳（手机底部导航 / 平板侧栏）",
+                    "已完成 · 自适应外壳（顶部导航栏 / 侧边栏）",
                     "已完成 · 对话页玻璃材质与动效（本地演示数据）",
                     "未接入 · DSH 引擎、容器、终端、远程主机",
                 ).forEach { line ->
@@ -225,75 +196,6 @@ private fun ThemeChoice(
                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-    }
-}
-
-/**
- * 模式选项：单选行。选中时左侧色条 + 渐变描边 + 右侧对勾，未选中只有细线。
- *
- * 为什么放在设置页：2.2 把模式切换从主界面移走，它属于"一次性配置"而不是
- * 高频操作；放在这里能让输入容器只保留一个焦点。
- */
-@Composable
-private fun ModeOption(mode: QyraMode, selected: Boolean, onSelect: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onSelect),
-        shape = RoundedCornerShape(QyraTokens.RadiusSm),
-        color = if (selected) {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-        } else {
-            Color.Transparent
-        },
-        border = BorderStroke(
-            0.8.dp,
-            if (selected) mode.colors.last().copy(alpha = 0.7f) else scheme.outline,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = QyraTokens.GapMd, vertical = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // 左侧色条：模式色的最小化表达，比整行染色克制。
-            Box(
-                modifier = Modifier
-                    .size(width = 4.dp, height = 30.dp)
-                    .background(Brush.linearGradient(mode.colors), RoundedCornerShape(2.dp)),
-            )
-            Spacer(Modifier.width(QyraTokens.GapMd))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = mode.label,
-                        fontSize = 14.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = scheme.onSurface,
-                    )
-                    Spacer(Modifier.width(QyraTokens.GapSm))
-                    Text(
-                        text = mode.status,
-                        fontFamily = MonoFont,
-                        fontSize = 10.5.sp,
-                        color = QyraTokens.Warn,
-                    )
-                }
-                Text(
-                    text = mode.detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
-                )
-            }
-            if (selected) {
-                Icon(
-                    Icons.Rounded.CheckCircle,
-                    contentDescription = "已选中",
-                    modifier = Modifier.size(18.dp),
-                    tint = mode.colors.last(),
-                )
-            }
         }
     }
 }

@@ -11,12 +11,30 @@
 // 保证「统一视觉 + 模式可辨」。
 //
 // 状态一律如实：两条链路都还没接后端，所以状态胶囊写「未接入 / 未接管」，不装绿灯。
+//
+// 多模态输入（本轮新增）：
+//   · 输入框左侧「+」玻璃按钮 → 向上弹出毛玻璃菜单（相册多选 / 拍照 / 选文件）；
+//   · 选中的附件以 64dp 缩略卡横向排在输入框正上方，可单个移除，图片可全屏预览；
+//   · 发送键分空态（禁用、灰底）与激活态（渐变 + 呼吸光晕）；
+//   · 附件只活在内存里：发送后清空，回执只如实写「已附带 N 个附件（未上传）」。
+//
+// 2.4 输入链路（本轮新增）：
+//   · 第三项「文件」走宿主 SAF，白名单 / 20 MB 单文件 / 60 MB 单批三道闸门在
+//     `input/qyra_document_picker.dart`；
+//   · 草稿：输入 400ms 防抖落盘、失焦与销毁立即 flush、发送即清空；
+//   · 状态行右侧从写死的「模式与设置」改成宿主推来的真实模型名；
+//   · 平板支持宿主推送的跨 App 拖拽（`dragState` / `filesDropped`），
+//     手机档完全不出现拖拽痕迹；
+//   · 菜单展开前先量上方空间，放不下就压成可滚动，连一项都放不下就只提示。
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 
 import 'package:dsh_app/ui/theme/glass.dart';
 import 'package:dsh_app/ui/theme/motion.dart';
@@ -24,8 +42,28 @@ import 'package:dsh_app/ui/theme/shapes.dart';
 import 'package:dsh_app/ui/theme/surfaces.dart';
 import 'package:dsh_app/ui/theme/typography.dart';
 
+import '../input/qyra_document_picker.dart';
+import '../input/qyra_draft_store.dart';
 import '../theme/qyra_brand.dart';
+import '../widgets/qyra_attachment_strip.dart';
 import '../widgets/qyra_mark.dart';
+import '../widgets/qyra_picture_viewer.dart';
+
+/// 输入容器的最大宽度。
+///
+/// 内容区沿用 [QyraBrand.maxContentWidth]（860，读气泡更舒展）；输入容器收窄到
+/// 720，让「打字」这一动作的视线跨度不超过一行 40 个等宽字符。数值与平板断点
+/// 同档只是巧合，语义上它不是断点，所以不复用 [QyraBrand.tabletBreakpoint]。
+const double _composerMaxWidth = 720;
+
+/// `AnimatedSize` 专用时长。
+///
+/// 不能直接传 [AppMotion.of]：系统「移除动画」时它会归零，而零时长会让
+/// `RenderAnimatedSize` 在自己的 `performLayout` 里同步 `markNeedsLayout`，
+/// 框架直接断言 "A RenderAnimatedSize was mutated in its own performLayout"。
+/// 1ms 在观感上同样是瞬变，但要走一帧，不会自伤。
+Duration _sizeDuration(BuildContext context, Duration token) =>
+    AppMotion.reduced(context) ? const Duration(milliseconds: 1) : token;
 
 /// 运行模式。两种模式对应两条完全不同的执行链路。
 enum QyraMode {
@@ -88,7 +126,10 @@ enum QyraMode {
 
 /// 与宿主（Kotlin/Compose）之间的最小通道。
 ///
-/// 只做两件事：请求打开某个覆盖页、把模式变更同步给宿主（宿主据此给页面头部换色）。
+/// 只做四件事：请求打开某个覆盖页、把模式变更同步给宿主（宿主据此给页面头部换色）、
+/// 请宿主拉起系统文件选择器、拉一次模型参数。宿主 → Dart 的四条推送（模式、参数、
+/// 拖拽状态、拖拽落地）都收敛在 [bindHostListener] 里 —— **同一个 channel 只能挂
+/// 一个 `setMethodCallHandler`**，分成四个 bind 方法会互相顶掉，只剩最后一个生效。
 /// 单测环境没有宿主，调用会抛 MissingPluginException，这里统一吞掉。
 class QyraHost {
   const QyraHost();
@@ -105,19 +146,63 @@ class QyraHost {
     }
   }
 
-  /// 宿主 → Dart 的模式推送。
+  /// 请宿主拉起系统文件选择器（SAF），最多带回 [maxCount] 个文件。
   ///
-  /// 2.2 起模式切换从主界面挪到设置页，操作发生在**宿主**（Compose）侧，
-  /// 因此必须由宿主反向通知 Flutter，否则对话页的配色与预设不会跟着变。
-  void bindModeListener(void Function(QyraMode mode) onMode) {
+  /// 过滤与文案在 [QyraDocumentPicker] 里，这里只负责转发，方便页面层通过
+  /// 一个注入点（[QyraChatShell.picker]）替换掉整条链路做单测。
+  Future<QyraDocumentPick> pickFiles({required int maxCount}) =>
+      const QyraDocumentPicker().pick(maxCount: maxCount);
+
+  /// 宿主 → Dart 的全部推送。**合并成一个 handler**，见类注释。
+  ///
+  /// 四个回调都可空：页面只关心其中几条时不必写空函数。
+  void bindHostListener({
+    void Function(QyraMode mode)? onMode,
+    void Function(QyraModelConfig config)? onConfig,
+    void Function(QyraDropState state)? onDragState,
+    void Function(QyraDroppedFiles dropped)? onFilesDropped,
+  }) {
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'mode' && call.arguments is String) {
-        final id = call.arguments as String;
-        onMode(QyraMode.values.firstWhere((m) => m.id == id, orElse: () => QyraMode.deepSeek));
+      switch (call.method) {
+        case 'mode':
+          final id = call.arguments;
+          if (id is String && onMode != null) {
+            onMode(QyraMode.values.firstWhere(
+              (m) => m.id == id,
+              orElse: () => QyraMode.deepSeek,
+            ));
+          }
+        case 'config':
+          final config = QyraModelConfig.from(call.arguments);
+          if (config != null) onConfig?.call(config);
+        case 'dragState':
+          final map = _asStringMap(call.arguments);
+          if (map != null && onDragState != null) {
+            onDragState(
+              QyraDropState(
+                entered: map['state'] == 'entered',
+                count: _asInt(map['count']),
+              ),
+            );
+          }
+        case 'filesDropped':
+          final map = _asStringMap(call.arguments);
+          if (map != null && onFilesDropped != null) {
+            onFilesDropped(QyraDroppedFiles.from(map));
+          }
+        default:
+          break;
       }
       return null;
     });
   }
+
+  /// 只关心模式变更时的薄封装。
+  ///
+  /// 保留它是因为调用点曾经只有这一个；转发到 [bindHostListener] 而不是自己再
+  /// 挂一次 handler，否则第二次调用会把第一次的注册顶掉。
+  void bindModeListener(void Function(QyraMode mode) onMode) =>
+      bindHostListener(onMode: onMode);
 
   /// 启动时向宿主拉一次当前模式。
   /// 宿主可能带着 `-e mode aiqyll` 之类的启动参数起来，Flutter 侧必须跟它对齐，
@@ -143,8 +228,217 @@ class QyraHost {
       // 同上。
     }
   }
+
+  /// 启动时拉一次模型参数，用来把状态行右侧的「模式与设置」换成真实模型名。
+  ///
+  /// 拿不到就返回 null，状态行回落原文案 —— 宁可显示「模式与设置」这种不会错的
+  /// 提示，也不要凭空写一个 `deepseek-chat`。
+  Future<QyraModelConfig?> fetchConfig() async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getConfig');
+      return QyraModelConfig.from(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Map<Object?, Object?>? _asStringMap(Object? raw) {
+    if (raw is Map) return raw.cast<Object?, Object?>();
+    return null;
+  }
+
+  static int _asInt(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    return 0;
+  }
 }
 
+/// 模型与采样参数（宿主 `getConfig` / `config` 推送的同一套结构）。
+///
+/// 页面只用 [model] 做状态行展示；其余字段一并解析出来，是因为宿主推送时总会带上，
+/// 丢掉反而让人误以为参数没同步。
+@immutable
+class QyraModelConfig {
+  const QyraModelConfig({
+    required this.model,
+    required this.temperature,
+    required this.topP,
+    required this.maxTokens,
+    required this.contextLength,
+    required this.apiKey,
+    required this.baseUrl,
+  });
+
+  final String model;
+  final double temperature;
+  final double topP;
+  final int maxTokens;
+  final int contextLength;
+  final String apiKey;
+  final String baseUrl;
+
+  /// 解析宿主的 Map。字段缺失就用中性默认值 —— 参数面板还没保存过时宿主可能
+  /// 只回一个空 Map，这种情况不该被当成「没有模型」而整块不显示。
+  static QyraModelConfig? from(Object? raw) {
+    if (raw is! Map) return null;
+    final map = raw.cast<Object?, Object?>();
+    return QyraModelConfig(
+      model: map['model'] is String ? map['model'] as String : '',
+      temperature: _toDouble(map['temperature'], 0.7),
+      topP: _toDouble(map['topP'], 0.95),
+      maxTokens: _toInt(map['maxTokens'], 0),
+      contextLength: _toInt(map['contextLength'], 0),
+      apiKey: map['apiKey'] is String ? map['apiKey'] as String : '',
+      baseUrl: map['baseUrl'] is String ? map['baseUrl'] as String : '',
+    );
+  }
+
+  static double _toDouble(Object? raw, double fallback) {
+    if (raw is num) return raw.toDouble();
+    return fallback;
+  }
+
+  static int _toInt(Object? raw, int fallback) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    return fallback;
+  }
+}
+
+/// 宿主推送的拖拽状态（`dragState`）。
+@immutable
+class QyraDropState {
+  const QyraDropState({required this.entered, required this.count});
+
+  /// 拖拽是否在窗口内。`exited` 时 [count] 无意义。
+  final bool entered;
+
+  /// 当前拖着的文件个数。用来判断「放下去会不会超 9 个」。
+  final int count;
+}
+
+/// 宿主推送的拖拽落地（`filesDropped`）。
+@immutable
+class QyraDroppedFiles {
+  const QyraDroppedFiles({required this.files, required this.rejected});
+
+  final List<QyraAttachment> files;
+
+  /// 宿主侧就拒掉的（太大、读不到、类型不支持），只带文件名用于提示。
+  final List<String> rejected;
+
+  static QyraDroppedFiles from(Map<Object?, Object?> map) {
+    final files = <QyraAttachment>[];
+    final raw = map['files'];
+    if (raw is List) {
+      for (final entry in raw) {
+        final item = QyraDocumentPicker.attachmentFrom(entry);
+        if (item != null) files.add(item);
+      }
+    }
+    final rejected = <String>[];
+    final rawRejected = map['rejected'];
+    if (rawRejected is List) {
+      for (final entry in rawRejected) {
+        if (entry is Map) {
+          final name = entry['name'];
+          if (name is String && name.isNotEmpty) rejected.add(name);
+        } else if (entry is String && entry.isNotEmpty) {
+          rejected.add(entry);
+        }
+      }
+    }
+    return QyraDroppedFiles(files: files, rejected: rejected);
+  }
+}
+
+/// 多模态输入的选择器。
+///
+/// 抽成一层薄封装的三个理由：
+///   1. 单测可以注入假实现，完全绕开平台通道（image_picker 在 flutter_test 里
+///      没有宿主，一调就 MissingPluginException）；
+///   2. 把「用户取消 / 系统拒绝 / 文件被回收」这些异常统一收敛成空结果，
+///      页面层不必到处 try，也不会为了取消弹一句错；
+///   3. 将来加 file_picker（任意文件）或自研相机时，只改这里，不动对话页。
+class QyraAttachmentPicker {
+  const QyraAttachmentPicker();
+
+  /// 任意文件（文档 / 代码 / 压缩包）多选，走宿主通道。
+  ///
+  /// 与相册、相机走同一个注入点，是为了让页面层只有一个可替换的依赖：单测里
+  /// 覆写这一个方法，就能同时验证「图片附件条」和「文件附件条」。
+  Future<QyraDocumentPick> pickFiles({required int maxCount}) =>
+      const QyraDocumentPicker().pick(maxCount: maxCount);
+
+  /// 相册多选。用户取消或读取失败一律返回空列表。
+  Future<List<QyraAttachment>> pickImages() async {
+    try {
+      // Android 13+ 走系统 Photo Picker，13 以下走 ACTION_GET_CONTENT：
+      // 两条路都不需要读存储权限。
+      final files = await ImagePicker().pickMultiImage();
+      return [for (final file in files) _toAttachment(file)];
+    } catch (error, stack) {
+      // 相册被系统回收 / 权限被拒 / 通道异常：对用户静默退化，但必须留日志 ——
+      // 这里曾经把「拿不到 activity result」（BUG-01）吞得一点痕迹都没有。
+      debugPrint('[qyra] pickMultiImage failed: $error\n$stack');
+      return const <QyraAttachment>[];
+    }
+  }
+
+  /// 拍照。取消或失败返回 null。
+  Future<QyraAttachment?> pickCamera() async {
+    try {
+      final file = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        // 手机直出 4000px 的图对「看清一段报错截图」毫无帮助，只会拖慢解码与发送。
+        maxWidth: 2048,
+        imageQuality: 86,
+      );
+      return file == null ? null : _toAttachment(file);
+    } catch (error, stack) {
+      // 没有相机 / 用户拒绝授权 / 通道异常：同样静默，同样留日志。
+      debugPrint('[qyra] pickImage(camera) failed: $error\n$stack');
+      return null;
+    }
+  }
+
+  static const Set<String> _imageExtensions = {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.heic',
+    '.heif',
+    '.webp',
+    '.gif',
+    '.bmp',
+  };
+
+  QyraAttachment _toAttachment(XFile file) {
+    return QyraAttachment(
+      path: file.path,
+      name: _baseName(file),
+      isImage: _looksLikeImage(file.path),
+    );
+  }
+
+  static String _baseName(XFile file) {
+    if (file.name.isNotEmpty) return file.name;
+    final parts = file.path.split(RegExp(r'[\\/]'));
+    return parts.isEmpty ? file.path : parts.last;
+  }
+
+  /// 靠扩展名判图：image_picker 拿不到 MIME，而相机产物永远是图片，
+  /// 相册多选在 Android 上也只会返回图片，所以扩展名足够。
+  static bool _looksLikeImage(String path) {
+    final lower = path.toLowerCase();
+    return _imageExtensions.any(lower.endsWith);
+  }
+}
+
+/// 消息气泡。
 class QyraMessage {
   QyraMessage({required this.id, required this.fromUser, required this.text, this.mode});
 
@@ -157,64 +451,621 @@ class QyraMessage {
 }
 
 class QyraChatShell extends StatefulWidget {
-  const QyraChatShell({super.key, this.host = const QyraHost()});
+  const QyraChatShell({
+    super.key,
+    this.host = const QyraHost(),
+    this.picker = const QyraAttachmentPicker(),
+    this.initialDraft = '',
+    this.saveDraft = QyraDraftStore.save,
+  });
 
   final QyraHost host;
+
+  /// 多模态输入的选择器。默认走 image_picker + 宿主文件通道，单测注入假实现。
+  final QyraAttachmentPicker picker;
+
+  /// 冷启动时恢复的草稿。由 `main()` 在 `runApp` 之前读好传进来 —— 页面自己
+  /// 异步读会让输入框先空着再"啪"地出现一段文字，很像 bug。
+  final String initialDraft;
+
+  /// 草稿落盘函数。抽成函数而不是直接调静态方法，是为了单测能塞一个内存实现，
+  /// 不必去 mock 平台通道（SharedPreferences 在 flutter_test 里没有宿主）。
+  final Future<void> Function(String text) saveDraft;
 
   @override
   State<QyraChatShell> createState() => _QyraChatShellState();
 }
 
-class _QyraChatShellState extends State<QyraChatShell> {
+class _QyraChatShellState extends State<QyraChatShell> with WidgetsBindingObserver {
   final _composer = TextEditingController();
+  final _composerFocus = FocusNode();
   final _scroll = ScrollController();
   final _messages = <QyraMessage>[];
+
+  /// 待发送附件，只在内存里活一次（本轮不做持久化与上传）。
+  final _attachments = <QyraAttachment>[];
+
+  /// 「+」按钮与弹出菜单之间的锚点。用 LayerLink 而不是测量 RenderBox：
+  /// 菜单挂在页面级 Stack 上，靠 follower 跟着容器左上角走，容器高度变化
+  /// （输入框换行、附件条展开）时菜单自动跟随，不需要任何 post-frame 测量。
+  final _dockLink = LayerLink();
+
+  /// 只为了量一次「坞顶离屏幕顶有多远」—— 菜单要向上弹，得先知道上面还有
+  /// 多少空间，否则键盘弹起 + 横屏时菜单会被顶出屏幕。LayerLink 拿不到坐标，
+  /// 所以这里额外挂一个 GlobalKey。
+  final _dockKey = GlobalKey();
+
   var _nextId = 0;
   var _pending = false;
   var _mode = QyraMode.deepSeek;
 
+  /// 宿主当前的模型名。空串表示还没拿到（或宿主没配），状态行回落「模式与设置」。
+  var _model = '';
+
+  /// 菜单逻辑开关（用于遮罩与动画目标）。
+  var _menuOpen = false;
+
+  /// 菜单是否还在树上。收起动画要走完才卸载，所以与 [_menuOpen] 分开。
+  var _menuMounted = false;
+
+  /// 菜单可用高度（向上弹出时的天花板）。null = 没算过，按内容自然高度。
+  double? _menuAvailable;
+
+  /// 挂在菜单卡片上，用来实测它的真实高度。
+  ///
+  /// 为什么不用常量：菜单高度会随字号（textScale 1.5 能到 230dp）和字体 fallback
+  /// 漂移，写死 173 会把新加的第三项裁掉。只在「从未量到」时才用 173 兜底。
+  final _menuCardKey = GlobalKey();
+  var _menuHeight = 0.0;
+  var _menuHeightStale = true;
+  TextScaler? _menuTextScaler;
+
+  /// 发送键是否处于激活态（有文字或有附件）。由 [_refreshHasContent] 维护，
+  /// 只在真假切换时 setState，避免每敲一个字都重建整棵树。
+  var _hasContent = false;
+
+  /// 宿主推来的拖拽状态（仅平板）。null = 没有拖拽在进行。
+  QyraDropState? _dropState;
+  Timer? _dropExitTimer;
+
+  /// 草稿防抖。每敲一个字都写一次盘既没必要也会在低端机上掉帧。
+  Timer? _draftTimer;
+  static const Duration _draftDebounce = Duration(milliseconds: 400);
+
+  /// 「本版不支持预览」只提示一次：连续点五个文件弹五遍同一句话很烦。
+  var _previewNoticeShown = false;
+
+  /// 单条消息最多带 9 个附件：再多也看不清，且与菜单副标题的承诺保持一致。
+  static const int _maxAttachments = 9;
+
   @override
   void initState() {
     super.initState();
-    // 宿主改模式时反向通知（设置页里的切换走这条）。
-    widget.host.bindModeListener((mode) {
-      if (!mounted || mode == _mode) return;
-      setState(() => _mode = mode);
-    });
+    WidgetsBinding.instance.addObserver(this);
+    // 先把草稿塞进去再挂监听：否则「赋值」本身会被当成一次用户输入，把刚读出来
+    // 的草稿原样再存一遍。
+    _composer.text = widget.initialDraft;
+    _composer.addListener(_onComposerChanged);
+    _composerFocus.addListener(_onComposerFocus);
+    _refreshHasContent();
+
+    // 宿主 → Dart 的四条推送合并注册（同一个 channel 只能有一个 handler）。
+    widget.host.bindHostListener(
+      onMode: (mode) {
+        if (!mounted || mode == _mode) return;
+        setState(() => _mode = mode);
+      },
+      onConfig: (config) {
+        if (!mounted || config.model == _model) return;
+        setState(() => _model = config.model);
+      },
+      onDragState: _onDragState,
+      onFilesDropped: _onFilesDropped,
+    );
     // 与宿主对齐初始模式（宿主可能由启动参数指定）。
     widget.host.fetchMode().then((mode) {
       if (!mounted || mode == null || mode == _mode) return;
       setState(() => _mode = mode);
     });
+    // 状态行右侧要显示真实模型名，所以启动时拉一次。
+    widget.host.fetchConfig().then((config) {
+      if (!mounted || config == null || config.model.isEmpty || config.model == _model) return;
+      setState(() => _model = config.model);
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _composer.removeListener(_onComposerChanged);
+    _composerFocus.removeListener(_onComposerFocus);
+    _composerFocus.dispose();
+    _dropExitTimer?.cancel();
+    _pickWatchdog?.cancel();
+    // 页面被销毁（宿主关掉覆盖页 / 进程回收）时把最后一段文字落盘。
+    // 先 flush 再 dispose controller，否则读不到 text。
+    _flushDraft();
     _composer.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
+  /// 输入变化时只关心「空 → 非空」这一条边界，用来切发送键状态。
+  void _onComposerChanged() {
+    final next = _composer.text.trim().isNotEmpty || _attachments.isNotEmpty;
+    if (next != _hasContent) setState(() => _hasContent = next);
+    _scheduleDraftSave();
+  }
+
+  /// 失焦立即落盘：用户切走 / 收键盘时那一刻的文字才是最想留住的。
+  void _onComposerFocus() {
+    if (!_composerFocus.hasFocus) _flushDraft();
+  }
+
+  void _scheduleDraftSave() {
+    _draftTimer?.cancel();
+    _draftTimer = Timer(_draftDebounce, _flushDraft);
+  }
+
+  void _flushDraft() {
+    _draftTimer?.cancel();
+    _draftTimer = null;
+    unawaited(widget.saveDraft(_composer.text));
+  }
+
+  /// 不 setState 的版本：给已经在 setState 里的地方复用。
+  void _refreshHasContent() {
+    _hasContent = _composer.text.trim().isNotEmpty || _attachments.isNotEmpty;
+  }
+
+  /// 收起菜单。只在真的展开时 setState，避免每帧都重建。
+  void _closeMenu() {
+    if (!_menuOpen) return;
+    setState(() => _menuOpen = false);
+  }
+
+  void _toggleMenu() {
+    if (_menuOpen) {
+      _closeMenu();
+    } else {
+      _openMenu();
+    }
+  }
+
+  /// 展开菜单前先量一下上方空间。
+  ///
+  /// 菜单是向上弹出的，高度约 165–230dp（三项 + 分隔线 + 字号）。键盘弹起后手机上
+  /// 常常只剩一百多 dp，此时必须把菜单压成可滚动，而不是让它顶出屏幕 —— 顶出屏幕
+  /// 的部分用户点不到，还会盖住输入框。
+  void _openMenu() {
+    final box = _dockKey.currentContext?.findRenderObject() as RenderBox?;
+    final topInset = MediaQuery.maybePaddingOf(context)?.top ?? 0;
+    double? available;
+    if (box != null && box.hasSize) {
+      available = box.localToGlobal(Offset.zero).dy - topInset - 8;
+    }
+    if (available != null && available < 96) {
+      // 连一个菜单项都放不下：不弹，直接说清楚为什么。
+      _notify('窗口太矮，先收起键盘');
+      return;
+    }
+    setState(() {
+      _menuOpen = true;
+      _menuMounted = true;
+      _menuAvailable = available;
+    });
+    // 首帧之后才有 RenderBox 可量。false→true 这一次必须重测：中间可能旋转过、
+    // 也可能调过字号，旧值已经不可信。
+    _scheduleMenuMeasure();
+  }
+
+  /// 安排一次「帧后测量菜单高度」。
+  void _scheduleMenuMeasure() {
+    _menuHeightStale = true;
+    if (!_menuMounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measureMenuHeight());
+  }
+
+  /// 量菜单真实高度并缓存。
+  ///
+  /// 量到 0（还没布局 / 被压成 0 高）一律视为「未测量」，保留上一次的有效值：
+  /// 拿 0 去参与判定会让 `available < 0+8` 恒假，等于永远不压缩。
+  void _measureMenuHeight() {
+    if (!mounted || !_menuHeightStale) return;
+    final box = _menuCardKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final height = box.size.height;
+    _menuHeightStale = false;
+    if (height <= 0) return;
+    if ((height - _menuHeight).abs() < 0.5) return;
+    setState(() => _menuHeight = height);
+  }
+
+  /// 旋转：视口尺寸变了，菜单的自然高度与可用高度都要重算。
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    _scheduleMenuMeasure();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 字号变化**不会**触发 didChangeMetrics，只清那一处等于没修。
+    final scaler = MediaQuery.textScalerOf(context);
+    if (_menuTextScaler != scaler) {
+      _menuTextScaler = scaler;
+      _scheduleMenuMeasure();
+    }
+  }
+
+  /// 菜单收起动画走完后由菜单自己回调，此时才能把它移出树。
+  ///
+  /// 双重护栏：如果用户在这中间又把菜单点开了（`_menuOpen` 已回到 true），
+  /// 就不能卸载，否则会留下「看不见但吃掉全屏点击」的遮罩。
+  void _unmountMenu() {
+    if (!mounted || !_menuMounted || _menuOpen) return;
+    setState(() => _menuMounted = false);
+  }
+
+  /// 正在等系统选择器的那一次调用。
+  ///
+  /// **绝不用于拦截，也不用于置灰菜单**：它曾经是 `if (_picking) return;` 的再入
+  /// 闸门，结果把"宿主没回传 activity result"（BUG-01）从「一次可重试的卡顿」
+  /// 放大成「界面永久点不动」。2.4 又把「等待期间置灰」试了一遍，同一个坑：
+  /// 宿主不回调时用户点了没反应，菜单还停在展开态。
+  ///
+  /// 现在的分工：它只驱动**一句回执**（再点时提示「正在等待选择器返回…」，
+  /// 不重复发请求），外加一个看门狗自己复位。菜单项的 enabled 与它无关。
+  var _picking = false;
+
+  /// 选择器看门狗。
+  ///
+  /// **90s，不是 12s/45s**：`pickFiles` 的 round-trip 天然包含「用户在系统选择器里
+  /// 翻目录」的时间 —— 宿主必须等用户选完（或按返回）拿到 Activity result 才开始
+  /// 拷贝、才回结果。阈值定短了会在每次正常挑选时误触发：解锁后用户再点，宿主那边
+  /// 的 in-flight 还没落，回 `busy`，现场表现正好是我们要消灭的「点了没反应」。
+  /// 90s 覆盖绝大多数真实挑选时长，真失联时用户本来也在等系统选择器。
+  ///
+  /// 三个入口（相册 / 拍照 / 文件）共用这一个值。
+  Timer? _pickWatchdog;
+  static const Duration _pickWatchdogDelay = Duration(seconds: 90);
+
+  void _armPickWatchdog() {
+    _pickWatchdog?.cancel();
+    _pickWatchdog = Timer(_pickWatchdogDelay, () {
+      if (!mounted || !_picking) return;
+      debugPrint('[qyra] picker idle > ${_pickWatchdogDelay.inSeconds}s; unlocking');
+      // 必须 setState：裸字段改动不会触发重建。
+      setState(() => _picking = false);
+    });
+  }
+
+  void _setPicking(bool value) {
+    if (_picking == value) return;
+    _pickWatchdog?.cancel();
+    _pickWatchdog = null;
+    if (value) _armPickWatchdog();
+    if (!mounted) {
+      _picking = value;
+      return;
+    }
+    setState(() => _picking = value);
+  }
+
+  /// 宿主回 `busy`：它那边还在飞，不是真的空闲。
+  ///
+  /// 此时不能按「本次选择结束」处理（否则 `_picking` 归 false，用户再点又会撞
+  /// `busy`），要把它当成仍在等待 —— 重置看门狗、保持 `_picking`，只给一句回执。
+  void _holdForHostBusy() {
+    _armPickWatchdog();
+    if (_picking) return;
+    if (!mounted) {
+      _picking = true;
+      return;
+    }
+    setState(() => _picking = true);
+  }
+
+  /// 已经有一次选择在飞：收菜单 + 给回执，不发第二次请求。
+  ///
+  /// 返回 true 表示本次点击到此为止。这是「点了必须有反应」与「不能同时起两个
+  /// activity」的折中 —— 灰态看起来更像坏了。
+  bool _guardReentry() {
+    if (!_picking) return false;
+    _notify('正在等待选择器返回…');
+    return true;
+  }
+
+  Future<void> _pickFromGallery() async {
+    // 先收菜单：不管后面成功、失败还是永远不返回，菜单都不该停在展开态。
+    _closeMenu();
+    if (_guardReentry()) return;
+    _setPicking(true);
+    try {
+      final picked = await widget.picker.pickImages();
+      // 一行成功日志：这条链路一旦断了（宿主不转发 activity result），
+      // 有它就能一眼区分"用户取消了"和"结果根本没回来"。
+      debugPrint('[qyra] gallery pick returned ${picked.length} item(s)');
+      if (!mounted || picked.isEmpty) return;
+      _addAttachments(picked);
+    } catch (error, stack) {
+      // 不弹错打扰用户，但要能在 logcat 里查到，别无声无息。
+      debugPrint('[qyra] pickImages failed: $error\n$stack');
+    } finally {
+      _setPicking(false);
+    }
+  }
+
+  Future<void> _pickFromCamera() async {
+    _closeMenu();
+    if (_guardReentry()) return;
+    _setPicking(true);
+    try {
+      final shot = await widget.picker.pickCamera();
+      debugPrint('[qyra] camera pick returned ${shot == null ? 'null (cancelled)' : shot.name}');
+      if (!mounted || shot == null) return;
+      _addAttachments([shot]);
+    } catch (error, stack) {
+      debugPrint('[qyra] pickCamera failed: $error\n$stack');
+    } finally {
+      _setPicking(false);
+    }
+  }
+
+  /// 文档 / 代码 / 压缩包：请宿主拉起系统文件选择器。
+  Future<void> _pickFiles() async {
+    _closeMenu();
+    if (_guardReentry()) return;
+    final remaining = _maxAttachments - _attachments.length;
+    if (remaining <= 0) {
+      _notify(_MenuCard.fullHint);
+      return;
+    }
+    _setPicking(true);
+    // 宿主回 busy 时把「仍在等待」的状态交还给看门狗，不能让 finally 把它清掉。
+    var handOffToHost = false;
+    try {
+      final result = await widget.picker.pickFiles(maxCount: remaining);
+      debugPrint(
+        '[qyra] pickFiles returned ${result.accepted.length} item(s), '
+        'cancelled=${result.cancelled}, busy=${result.busy}',
+      );
+      if (!mounted) return;
+      if (result.busy) {
+        // 宿主上一次还在飞（它的 in-flight 闸门没落）。这不是空闲，也不是失败：
+        // 保持 _picking、重置计时，并明确告诉用户为什么没动静。
+        handOffToHost = true;
+        _holdForHostBusy();
+        _notify('上一次选择还没返回，稍后再试');
+        return;
+      }
+      final notices = <String>[...result.notices];
+      if (result.accepted.isNotEmpty) notices.addAll(_addAttachments(result.accepted));
+      // 取消一条都不弹：用户主动退出不是错误。
+      if (result.cancelled) return;
+      _notifyAll(notices);
+    } catch (error, stack) {
+      debugPrint('[qyra] pickFiles failed: $error\n$stack');
+    } finally {
+      if (!handOffToHost) _setPicking(false);
+    }
+  }
+
+  /// 加入附件，返回「因为重名被跳过」的提示。
+  ///
+  /// 判重键是**文件名**不是路径：同一张图被相册和文件选择器各选一次时，宿主会把
+  /// 它们拷成两个不同的临时路径，但用户看到的是同一张图，加两遍纯属添乱。
+  List<String> _addAttachments(List<QyraAttachment> items) {
+    final duplicates = <String>[];
+    setState(() {
+      for (final item in items) {
+        if (_attachments.length >= _maxAttachments) break;
+        if (_attachments.any((existing) => existing.name == item.name)) {
+          duplicates.add(item.name);
+          continue;
+        }
+        _attachments.add(item);
+      }
+      _refreshHasContent();
+    });
+    return [for (final name in duplicates) '$name 已在附件中'];
+  }
+
+  void _removeAttachment(QyraAttachment target) {
+    setState(() {
+      _attachments.removeWhere((item) => item.path == target.path);
+      _refreshHasContent();
+    });
+    unawaited(_purgeTempFiles([target]));
+  }
+
+  /// 点附件卡片：图片进全屏预览，非图片给一句「只能预览图片」。
+  void _openAttachment(QyraAttachment target) {
+    if (!target.isImage) {
+      if (_previewNoticeShown) return;
+      _previewNoticeShown = true;
+      // 不带文件名：`$name` 在字符串里会被读成占位符，而且长名字会顶破 SnackBar。
+      _notify('本版只能预览图片');
+      return;
+    }
+    // 预览只看图片，所以下标必须相对**图片子列表**算。用 _attachments 的下标会
+    // 在「前面有非图片附件」时错位，点第 3 个附件打开第 1 张图。
+    final paths = [
+      for (final item in _attachments)
+        if (item.isImage) item.path,
+    ];
+    final index = paths.indexOf(target.path);
+    if (index < 0) return;
+    unawaited(openQyraPictureViewer(context, paths: paths, initialIndex: index));
+  }
+
+  /// 删掉我们自己拷进 `qyra_att` 的临时文件。
+  ///
+  /// 只认路径里含 `qyra_att` 的：相册和文件选择器给的原始路径属于用户数据，
+  /// 删了就是事故。异常一律吞掉 —— 清理失败不影响任何功能。
+  Future<void> _purgeTempFiles(Iterable<QyraAttachment> items) async {
+    for (final item in items) {
+      if (!item.path.contains('qyra_att')) continue;
+      try {
+        await File(item.path).delete();
+      } catch (error) {
+        debugPrint('[qyra] temp cleanup skipped: ${item.path} ($error)');
+      }
+    }
+  }
+
+  void _notify(String message) => _notifyAll([message]);
+
+  /// 多条提示合成一条 SnackBar。
+  ///
+  /// 一次选 9 个文件可能同时踩中「不支持 .exe」「超过 20 MB」「已在上限」三条，
+  /// 连弹三个 SnackBar 会把前面两条挤掉，用户只看到最后一句。合成一条反而完整。
+  void _notifyAll(Iterable<String> messages) {
+    final text = messages.join('\n');
+    if (text.isEmpty || !mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      // 用 removeCurrentSnackBar 而不是 hideCurrentSnackBar：后者先播 250ms 退场，
+      // 中间会出现「上一条已消失、下一条未进场」的空窗，连着选文件时看着像丢了提示。
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          // 不加 maxLines/ellipsis：短句本来就单行，长名字折两行可以接受，
+          // 截断反而正好吃掉句尾「N 个未加入」。
+          content: Text(text, style: const TextStyle(fontSize: 12.5, height: 1.45)),
+          behavior: SnackBarBehavior.floating,
+          margin: EdgeInsets.fromLTRB(
+            QyraBrand.gapMd,
+            0,
+            QyraBrand.gapMd,
+            _snackBarBottomInset(),
+          ),
+          shape: const RoundedRectangleBorder(borderRadius: AppShape.radiusSm),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+  }
+
+  /// SnackBar 该浮在多高。
+  ///
+  /// 优先键盘（键盘弹起时输入坞已经被顶上去，SnackBar 再按坞顶算会压在键盘下面）；
+  /// 其次输入坞实测坞顶 —— 有附件时坞会长高一整条附件带，写死的 110 会盖住它；
+  /// 都没有才退回 110 / 182。
+  double _snackBarBottomInset() {
+    final media = MediaQuery.maybeOf(context);
+    final viewInsets = media?.viewInsets.bottom ?? 0;
+    if (viewInsets > 0) return viewInsets + 8;
+    final box = _dockKey.currentContext?.findRenderObject() as RenderBox?;
+    final screenHeight = media?.size.height ?? 0;
+    if (box != null && box.hasSize && screenHeight > 0) {
+      final dockTop = box.localToGlobal(Offset.zero).dy;
+      if (dockTop > 0 && dockTop < screenHeight) {
+        return screenHeight - dockTop + 8;
+      }
+    }
+    return _attachments.isEmpty ? 110 : 182;
+  }
+
+  /// 宿主推来的拖拽状态（仅平板）。
+  void _onDragState(QyraDropState state) {
+    if (!mounted) return;
+    // 手机档不留任何拖拽痕迹：手机上根本没有「从别的窗口拖进来」这回事，
+    // 万一路由到一条过期的推送，也不该在手机界面上凭空跳出一条提示。
+    if (!isTabletWidth(MediaQuery.sizeOf(context).width)) return;
+    if (!state.entered) {
+      // 退出延迟 120ms：跨 App 拖拽贴着窗口边缘时 entered/exited 会来回抖，
+      // 立刻收起会让高亮边框闪个不停。
+      _dropExitTimer?.cancel();
+      _dropExitTimer = Timer(const Duration(milliseconds: 120), () {
+        if (!mounted || _dropState == null) return;
+        setState(() => _dropState = null);
+      });
+      return;
+    }
+    _dropExitTimer?.cancel();
+    setState(() => _dropState = state);
+  }
+
+  /// 宿主推来的拖拽落地。
+  ///
+  /// 不做乐观 UI：文件是宿主拷好之后才推过来的，界面上「先假装加上、失败再删」
+  /// 只会让人以为文件已经在附件里了。
+  void _onFilesDropped(QyraDroppedFiles dropped) {
+    if (!mounted) return;
+    _dropExitTimer?.cancel();
+    setState(() => _dropState = null);
+
+    final remaining = _maxAttachments - _attachments.length;
+    final accepted = <QyraAttachment>[];
+    for (final item in dropped.files) {
+      if (accepted.length >= remaining) break;
+      if (_attachments.any((existing) => existing.name == item.name)) continue;
+      if (accepted.any((existing) => existing.name == item.name)) continue;
+      accepted.add(item);
+    }
+    final duplicateNotices = accepted.isEmpty ? const <String>[] : _addAttachments(accepted);
+
+    final overflow = dropped.files.length + dropped.rejected.length - accepted.length;
+    if (overflow <= 0) {
+      _notifyAll(duplicateNotices);
+      return;
+    }
+    final notices = <String>[...duplicateNotices];
+    if (accepted.length >= remaining) {
+      // 与 `_MenuCard.fullHint` 同一句式（`已达 9 个上限，N 个未加入`）：
+      // SnackBar 是整行宽，放得下计数；不写「已加入 N 个」因为附件条上数得出。
+      notices.add('已达 9 个上限，$overflow 个未加入');
+    } else {
+      notices.add('$overflow 个文件未能加入');
+    }
+    _notifyAll(notices);
+  }
+
   void _send([String? preset]) {
     final text = (preset ?? _composer.text).trim();
-    if (text.isEmpty || _pending) return;
-    _composer.clear();
+    // 数量在发送的这一刻定格：下面会清空附件列表。
+    final count = _attachments.length;
+    // 空态发送键本身就是禁用的；这里再拦一次，因为键盘回车与空状态预设卡片
+    // 走的是同一条 _send，不能靠按钮的 onTap: null 兜住。
+    if ((text.isEmpty && count == 0) || _pending) return;
+
     final mode = _mode;
+    final label = count == 0
+        ? text
+        : (text.isEmpty ? '〔$count 个附件〕' : '$text\n〔附 $count 个附件〕');
+    // 先把要清掉的附件留下来，setState 之后列表就空了，删临时文件需要它。
+    final sent = List<QyraAttachment>.of(_attachments);
+
+    _composer.clear();
+    // 发出去的正文不再是草稿：立刻落空串，别等防抖那 400ms（中途被杀进程会复活）。
+    _draftTimer?.cancel();
+    _draftTimer = null;
+    unawaited(widget.saveDraft(''));
     setState(() {
-      _messages.add(QyraMessage(id: _nextId++, fromUser: true, text: text, mode: mode));
+      _messages.add(QyraMessage(id: _nextId++, fromUser: true, text: label, mode: mode));
       _pending = true;
+      // 附件发完即弃：本轮没有上传链路，留着只会让人以为「已经传上去了」。
+      _attachments.clear();
+      _hasContent = false;
+      _menuOpen = false;
+      _menuMounted = false;
     });
+    unawaited(_purgeTempFiles(sent));
     _scrollToEnd();
     Timer(AppMotion.slow, () {
       if (!mounted) return;
+      final tail = count == 0 ? '' : '\n已附带 $count 个附件（本轮仅界面预览，未上传）。';
       setState(() {
         _messages.add(
           QyraMessage(
             id: _nextId++,
             fromUser: false,
-            text: mode == QyraMode.deepSeek
-                ? '内置 DeepSeek 引擎尚未接入，这条是界面演示回执。\n接入后这里会流式输出推理与答案。'
-                : 'AiQyll 的容器与终端尚未接管，这条是界面演示回执。\n接入后这里会输出真实命令与文件改动。',
+            text: (mode == QyraMode.deepSeek
+                    ? '内置 DeepSeek 引擎尚未接入，这条是界面演示回执。\n接入后这里会流式输出推理与答案。'
+                    : 'AiQyll 的容器与终端尚未接管，这条是界面演示回执。\n接入后这里会输出真实命令与文件改动。') +
+                tail,
             mode: mode,
           ),
         );
@@ -237,65 +1088,160 @@ class _QyraChatShellState extends State<QyraChatShell> {
 
   @override
   Widget build(BuildContext context) {
-    // 嵌入模式下（宿主直接挂 FlutterView，没有 Scaffold），树上没有 Material 祖先，
+    // 键盘高度只能在 build 里读（initState 阶段还没有 MediaQuery）。
+    // 嵌入场景下宿主是 edge-to-edge + adjustResize，键盘不会替我们缩小窗口，
+    // 必须自己让位，否则输入容器整块落在键盘下面（OBS-04）。
+    final imeBottom = MediaQuery.viewInsetsOf(context).bottom;
+    // 嵌入模式下（宿主直接挂 FlutterView），树上没有 Material 祖先，
     // TextField / InkWell 会直接抛断言，这里补一层透明 Material。
+    //
+    // 里面还要再套一层透明 Scaffold：`ScaffoldMessenger.showSnackBar` 在没有
+    // 任何 Scaffold 时会直接断言（"no descendant Scaffolds to present to"），
+    // 而附件过滤的提示全靠 SnackBar。Scaffold 只做「挂载点」：
+    //   · backgroundColor 透明，页面底色仍由 _PageBackdrop 画；
+    //   · resizeToAvoidBottomInset 关掉，键盘让位由下面的 AnimatedPadding 负责，
+    //     否则两套让位叠加，输入框会被顶高一倍。
     return Material(
       color: Colors.transparent,
-      child: _PageBackdrop(
-        mode: _mode,
-        child: SafeArea(
-          // 顶部内边距由宿主（Compose）负责：嵌入场景下 FlutterView 拿到的
-          // MediaQuery.padding.top 实测为 0，若再靠 SafeArea 顶栏会压到状态栏下。
-          top: false,
-          bottom: true,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              // 手机与平板共用同一容器，平板只是放宽并居中，不再有侧栏/Tab。
-              final tablet = isTabletWidth(constraints.maxWidth);
-              final maxWidth = tablet ? QyraBrand.maxContentWidth : double.infinity;
-              // 顶栏由宿主（Compose 顶部导航栏）承担，这里不再重复品牌行。
-              return Column(
-                children: [
-                  Expanded(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: maxWidth),
-                        child: _messages.isEmpty
-                            ? _EmptyState(mode: _mode, onPreset: _send)
-                            : ListView.builder(
-                                controller: _scroll,
-                                padding: const EdgeInsets.fromLTRB(
-                                  QyraBrand.gapLg,
-                                  QyraBrand.gapSm,
-                                  QyraBrand.gapLg,
-                                  QyraBrand.gapLg,
-                                ),
-                                itemCount: _messages.length + (_pending ? 1 : 0),
-                                itemBuilder: (context, i) {
-                                  if (i >= _messages.length) return _ThinkingBubble(mode: _mode);
-                                  return _Bubble(message: _messages[i], index: i);
-                                },
-                              ),
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        resizeToAvoidBottomInset: false,
+        body: _PageBackdrop(
+          mode: _mode,
+          child: SafeArea(
+            // 顶部内边距由宿主（Compose）负责：嵌入场景下 FlutterView 拿到的
+            // MediaQuery.padding.top 实测为 0，若再靠 SafeArea 顶栏会压到状态栏下。
+            top: false,
+            // 键盘弹起时底部系统留白由键盘本身占掉，再叠一层 SafeArea 会多出一条空隙。
+            bottom: imeBottom == 0,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                // 手机与平板共用同一容器，平板只是放宽并居中，不再有侧栏/Tab。
+                final tablet = isTabletWidth(constraints.maxWidth);
+                final contentWidth = tablet ? QyraBrand.maxContentWidth : double.infinity;
+                // 输入容器比内容区更窄：打字的横向视线跨度不该跟读气泡一样宽。
+                final dockWidth = tablet ? _composerMaxWidth : double.infinity;
+                // 顶栏由宿主（Compose 顶部导航栏）承担，这里不再重复品牌行。
+                return Stack(
+                  children: [
+                    Column(
+                      children: [
+                        Expanded(
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(maxWidth: contentWidth),
+                              child: _messages.isEmpty
+                                  ? _EmptyState(mode: _mode, onPreset: _send)
+                                  : ListView.builder(
+                                      controller: _scroll,
+                                      padding: const EdgeInsets.fromLTRB(
+                                        QyraBrand.gapLg,
+                                        QyraBrand.gapSm,
+                                        QyraBrand.gapLg,
+                                        QyraBrand.gapLg,
+                                      ),
+                                      itemCount: _messages.length + (_pending ? 1 : 0),
+                                      itemBuilder: (context, i) {
+                                        if (i >= _messages.length) return _ThinkingBubble(mode: _mode);
+                                        return _Bubble(message: _messages[i], index: i);
+                                      },
+                                    ),
+                            ),
+                          ),
+                        ),
+                        // 输入容器整体抬到键盘之上：外面的 Expanded 会自动少掉这段高度，
+                        // 消息区跟着缩短，不会出现"容器盖住最后一条消息"。
+                        AnimatedPadding(
+                          duration: AppMotion.of(context, AppMotion.standard),
+                          curve: AppMotion.std,
+                          padding: EdgeInsets.only(bottom: imeBottom),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(maxWidth: dockWidth),
+                              child: _buildDock(tablet),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    // 点内容区任意位置收起菜单。铺在内容之上、菜单之下：
+                    // 遮罩只吃掉「外部点击」，菜单本身仍然可点。
+                    //
+                    // 关键：这一层**常驻**，靠 IgnorePointer 开关，而不是按需插入。
+                    // 一旦按需插入，Stack 的子节点下标就会整体前移，菜单会被当成
+                    // 新元素重建（而不是 didUpdateWidget），收起动画就再也不会被
+                    // 通知完成，菜单会永远挂在树上。
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        ignoring: !_menuOpen,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _closeMenu,
+                          child: const SizedBox.expand(),
+                        ),
                       ),
                     ),
-                  ),
-                  Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: maxWidth),
-                      child: _ControlDock(
-                        mode: _mode,
-                        composer: _composer,
-                        onSend: _send,
-                        onOpenPanel: (p) => widget.host.openPanel(p),
+                    // 菜单浮在输入容器正上方、与容器左边缘对齐（不是屏幕居中）。
+                    // follower 的锚点在 _ControlDock 的 CompositedTransformTarget 上。
+                    if (_menuMounted)
+                      CompositedTransformFollower(
+                        link: _dockLink,
+                        // 首帧还没连上锚点时不要画在 (0,0) 闪一下。
+                        showWhenUnlinked: false,
+                        targetAnchor: Alignment.topLeft,
+                        followerAnchor: Alignment.bottomLeft,
+                        offset: const Offset(0, -8),
+                        child: _AttachmentMenu(
+                          open: _menuOpen,
+                          mode: _mode,
+                          available: _menuAvailable,
+                          menuHeight: _menuHeight,
+                          cardKey: _menuCardKey,
+                          filesFull: _attachments.length >= _maxAttachments,
+                          onPickGallery: _pickFromGallery,
+                          onPickCamera: _pickFromCamera,
+                          onPickFiles: _pickFiles,
+                          onDismissed: _unmountMenu,
+                        ),
                       ),
-                    ),
-                  ),
-                ],
-              );
-            },
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  /// 输入容器。平板档额外包一层 [DragTarget]，见下。
+  Widget _buildDock(bool tablet) {
+    final dock = _ControlDock(
+      key: _dockKey,
+      mode: _mode,
+      model: _model,
+      composer: _composer,
+      composerFocus: _composerFocus,
+      attachments: _attachments,
+      hasContent: _hasContent,
+      menuOpen: _menuOpen,
+      link: _dockLink,
+      dropState: _dropState,
+      remaining: _maxAttachments - _attachments.length,
+      onToggleMenu: _toggleMenu,
+      onRemoveAttachment: _removeAttachment,
+      onTapAttachment: _openAttachment,
+      onSend: _send,
+      onOpenPanel: (p) => widget.host.openPanel(p),
+    );
+    if (!tablet) return dock;
+    // 跨 App 拖拽真正落地走的是宿主推送（`dragState` / `filesDropped`）——
+    // Flutter 侧看不到别的 App 的拖拽会话，收不到 DragTarget 事件。
+    // 这里留一个**不接收**的 DragTarget 只是占位：让「拖到输入区」这块区域的
+    // 命中语义明确，也避免将来接入 Flutter 内部拖拽时又得改一遍结构。
+    return DragTarget<Object>(
+      onWillAcceptWithDetails: (_) => false,
+      builder: (context, candidate, rejected) => dock,
     );
   }
 }
@@ -482,27 +1428,155 @@ class _PresetCardState extends State<_PresetCard> {
   }
 }
 
-/// 一体化输入容器（2.2）。
+/// 一体化输入容器（2.2 / 多模态）。
 ///
 /// 版式变化：**模式切换从主界面移除**，挪到设置页；四个功能入口上移到顶部导航栏与侧边栏。
-/// 容器里只剩两行 —— 当前模式的状态行（只读，点击进设置）+ 输入框与发送键。
-/// 这样输入区只有一个焦点，不再和导航抢注意力。
+/// 容器里自上而下是 —— 当前模式的状态行（只读，点击进设置）、附件预览条（有附件才出现）、
+/// 输入行（「+」按钮 + 输入框 + 发送键）。
+/// 这样输入区只有一个焦点，不再和导航抢注意力；附件条单独占一行，不挤占文字区域。
 class _ControlDock extends StatelessWidget {
   const _ControlDock({
+    super.key,
     required this.mode,
+    required this.model,
     required this.composer,
+    required this.composerFocus,
+    required this.attachments,
+    required this.hasContent,
+    required this.menuOpen,
+    required this.link,
+    required this.dropState,
+    required this.remaining,
+    required this.onToggleMenu,
+    required this.onRemoveAttachment,
+    required this.onTapAttachment,
     required this.onSend,
     required this.onOpenPanel,
   });
 
   final QyraMode mode;
+
+  /// 当前模型名，空串时状态行右侧回落「模式与设置」。
+  final String model;
   final TextEditingController composer;
+  final FocusNode composerFocus;
+  final List<QyraAttachment> attachments;
+
+  /// 有文字或有附件：决定发送键是激活态还是禁用态。
+  final bool hasContent;
+  final bool menuOpen;
+
+  /// 「+」按钮的锚点，页面级 Stack 里的菜单跟着它走。
+  final LayerLink link;
+
+  /// 宿主推来的拖拽状态。手机档永远是 null，所以手机上没有一丝拖拽痕迹。
+  final QyraDropState? dropState;
+
+  /// 还能再加几个附件。用来判断「拖进来的数量会不会超上限」。
+  final int remaining;
+  final VoidCallback onToggleMenu;
+  final ValueChanged<QyraAttachment> onRemoveAttachment;
+  final ValueChanged<QyraAttachment> onTapAttachment;
   final void Function([String? preset]) onSend;
   final ValueChanged<String> onOpenPanel;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final drop = dropState;
+    final dropping = drop != null && drop.entered;
+    final over = dropping && drop.count > remaining;
+
+    Widget surface = GlassSurface(
+      tier: GlassTier.sheet,
+      padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _StatusRow(mode: mode, model: model, onTap: () => onOpenPanel('config')),
+          const SizedBox(height: QyraBrand.gapSm),
+          // 拖拽提示：只在平板、只在真的拖着东西进窗口时出现。用 AnimatedSize
+          // 让它挤进来而不是盖住输入行 —— 盖住会让人以为输入框消失了。
+          AnimatedSize(
+            duration: _sizeDuration(context, AppMotion.standard),
+            reverseDuration: _sizeDuration(context, AppMotion.quick),
+            curve: AppMotion.std,
+            alignment: Alignment.topCenter,
+            child: dropping
+                ? Padding(
+                    padding: const EdgeInsets.only(bottom: QyraBrand.gapSm),
+                    child: _DropHint(over: over, remaining: remaining, gradient: mode.gradient),
+                  )
+                : const SizedBox(width: double.infinity, height: 0),
+          ),
+          // 附件条：不在时高度收到 0，出现/移除都走 AnimatedSize，不「啪」地跳。
+          AnimatedSize(
+            duration: _sizeDuration(context, AppMotion.standard),
+            reverseDuration: _sizeDuration(context, AppMotion.quick),
+            curve: AppMotion.std,
+            alignment: Alignment.topCenter,
+            child: attachments.isEmpty
+                ? const SizedBox(width: double.infinity, height: 0)
+                : Padding(
+                    padding: const EdgeInsets.only(bottom: QyraBrand.gapSm),
+                    child: QyraAttachmentStrip(
+                      attachments: attachments,
+                      onRemove: onRemoveAttachment,
+                      onTap: onTapAttachment,
+                    ),
+                  ),
+          ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              _PlusButton(open: menuOpen, onTap: onToggleMenu),
+              const SizedBox(width: QyraBrand.gapSm),
+              Expanded(
+                child: TextField(
+                  controller: composer,
+                  focusNode: composerFocus,
+                  minLines: 1,
+                  maxLines: 5,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => onSend(),
+                  style: TextStyle(fontSize: 14.5, height: 1.5, color: scheme.onSurface),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    // 上游主题给 InputDecoration 设了填充底和描边，这里必须逐项关掉，
+                    // 否则输入框会变成"胶囊里再套一个胶囊"。
+                    filled: false,
+                    isCollapsed: true,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    disabledBorder: InputBorder.none,
+                    hintText: mode == QyraMode.deepSeek ? '问点什么，或贴一段代码' : '说清楚要做什么，我来执行',
+                    hintStyle: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                  ),
+                ),
+              ),
+              const SizedBox(width: QyraBrand.gapSm),
+              _SendButton(gradient: mode.gradient, active: hasContent, onTap: onSend),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    if (dropping) {
+      // 描边用前景画笔而不是 Border：Border 会挤占内容宽度，拖拽状态一变
+      // 整块输入区就会左右抖 1dp。
+      surface = CustomPaint(
+        foregroundPainter: _DropRingPainter(
+          accent: mode.gradient.last,
+          alarmColor: scheme.error,
+          alarm: over,
+        ),
+        child: surface,
+      );
+    }
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         QyraBrand.gapMd,
@@ -510,134 +1584,329 @@ class _ControlDock extends StatelessWidget {
         QyraBrand.gapMd,
         QyraBrand.gapMd,
       ),
-      child: GlassSurface(
-        tier: GlassTier.sheet,
-        padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _StatusRow(mode: mode, onTap: () => onOpenPanel('settings')),
-            const SizedBox(height: QyraBrand.gapSm),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: composer,
-                    minLines: 1,
-                    maxLines: 5,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => onSend(),
-                    style: TextStyle(fontSize: 14.5, height: 1.5, color: scheme.onSurface),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      // 上游主题给 InputDecoration 设了填充底和描边，这里必须逐项关掉，
-                      // 否则输入框会变成"胶囊里再套一个胶囊"。
-                      filled: false,
-                      isCollapsed: true,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      disabledBorder: InputBorder.none,
-                      hintText: mode == QyraMode.deepSeek ? '问点什么，或贴一段代码' : '说清楚要做什么，我来执行',
-                      hintStyle: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant),
-                      contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: QyraBrand.gapSm),
-                _SendButton(gradient: mode.gradient, onTap: onSend),
-              ],
+      // 锚定整个输入容器的左上角：菜单因此与容器左边缘对齐，而不是跟屏幕居中。
+      child: CompositedTransformTarget(link: link, child: surface),
+    );
+  }
+}
+
+/// 拖拽提示条：一行图标 + 一句「松手会怎样」。
+class _DropHint extends StatelessWidget {
+  const _DropHint({required this.over, required this.remaining, required this.gradient});
+
+  final bool over;
+  final int remaining;
+  final List<Color> gradient;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final tint = over ? scheme.error : gradient.last;
+    final text = over ? _MenuCard.fullHint : '松手加入附件（还可添加 $remaining 个）';
+    return Semantics(
+      liveRegion: true,
+      label: text,
+      child: Row(
+        children: [
+          Icon(
+            over ? Icons.error_outline_rounded : Icons.file_download_outlined,
+            size: 15,
+            color: tint,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, color: over ? scheme.error : scheme.onSurfaceVariant),
             ),
-          ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 拖拽时贴在输入容器外沿的一圈描边。
+///
+/// 两态都用现成令牌，不用自选色：
+/// - 不可放置：`scheme.error`（Danger）@0.72、1dp、不填充；
+/// - 可放置：`gradient.last` @0.65 描边 + 内部 @0.10 淡填充。
+///
+/// 为什么不加粗到 1.5dp、也不用更亮的红：比 Danger 更亮会被读成「高亮 = 可以放」，
+/// 而 1.5dp 打在玻璃 0.86 的实底上会糊出灰边。
+class _DropRingPainter extends CustomPainter {
+  const _DropRingPainter({required this.accent, required this.alarmColor, required this.alarm});
+
+  final Color accent;
+  final Color alarmColor;
+  final bool alarm;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    // 内缩半个描边宽度，线才不会被裁在盒子外面。
+    final rect = (Offset.zero & size).deflate(0.5);
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(AppShape.xl));
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    if (alarm) {
+      stroke.color = alarmColor.withValues(alpha: 0.72);
+    } else {
+      canvas.drawRRect(rrect, Paint()..color = accent.withValues(alpha: 0.10));
+      stroke.color = accent.withValues(alpha: 0.65);
+    }
+    canvas.drawRRect(rrect, stroke);
+  }
+
+  @override
+  bool shouldRepaint(_DropRingPainter oldDelegate) =>
+      oldDelegate.alarm != alarm || oldDelegate.accent != accent || oldDelegate.alarmColor != alarmColor;
+}
+
+/// 「+」按钮：与右侧发送键同尺寸（42dp）的圆形玻璃，视觉上左右对称。
+///
+/// 展开时自身从 `+` 转 45° 变成 `×`，用同一个手势承担「开」与「关」，
+/// 不额外加关闭键 —— 少一个需要辨认的控件。按压回缩与发送键同一档
+/// （[AppMotion.press] + [AppMotion.pressScale] 的近似值），两键手感才一致。
+class _PlusButton extends StatefulWidget {
+  const _PlusButton({required this.open, required this.onTap});
+
+  final bool open;
+  final VoidCallback onTap;
+
+  @override
+  State<_PlusButton> createState() => _PlusButtonState();
+}
+
+class _PlusButtonState extends State<_PlusButton> {
+  var _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      label: widget.open ? '收起附件菜单' : '添加附件',
+      child: AnimatedScale(
+        scale: _pressed ? 0.92 : 1.0,
+        duration: AppMotion.press,
+        curve: AppMotion.glide,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTapUp: (_) => setState(() => _pressed = false),
+          onTap: widget.onTap,
+          child: GlassSurface(
+            tier: GlassTier.card,
+            circle: true,
+            child: SizedBox(
+              width: 42,
+              height: 42,
+              child: AnimatedRotation(
+                // 0.125 圈 = 45°：`+` 的十字正好转成 `×`。
+                turns: widget.open ? 0.125 : 0,
+                duration: AppMotion.of(context, AppMotion.emphasized),
+                curve: AppMotion.std,
+                child: Icon(Icons.add_rounded, size: 21, color: scheme.onSurfaceVariant),
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
 }
 
-/// 状态行：模式名 + 真实状态 + 「去设置」暗示。点击跳到设置页的模式分组。
+/// 状态行：模式名 + 真实状态 + 右侧的模型名（拿不到时回落「模式与设置」）。
 class _StatusRow extends StatelessWidget {
-  const _StatusRow({required this.mode, required this.onTap});
+  const _StatusRow({required this.mode, required this.model, required this.onTap});
 
   final QyraMode mode;
+
+  /// 宿主当前的模型名。空串 = 还没拉到 / 没配，此时显示「模式与设置」。
+  final String model;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return InkWell(
-      borderRadius: AppShape.radiusSm,
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-        child: Row(
-          children: [
-            Container(
-              width: 6,
-              height: 6,
-              decoration: const BoxDecoration(color: Color(0xFFF5A524), shape: BoxShape.circle),
-            ),
-            const SizedBox(width: 6),
-            Flexible(
-              child: Text(
-                '${mode.shortLabel} · ${mode.status}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppType.monoSmall(color: scheme.onSurfaceVariant),
+    // 2.4：右侧从写死的「模式与设置」改成真实模型名。写死的那句话等于把「这里可以
+    // 点」当成信息，用户每次都要读一遍；模型名才是每次都可能变、值得扫一眼的东西。
+    final trailing = model.isEmpty ? '模式与设置' : model;
+    return Semantics(
+      button: true,
+      label: model.isEmpty ? '模型与参数' : '模型与参数，当前 $model',
+      child: InkWell(
+        borderRadius: AppShape.radiusSm,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+          child: Row(
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: const BoxDecoration(color: Color(0xFFF5A524), shape: BoxShape.circle),
               ),
-            ),
-            const SizedBox(width: 4),
-            Icon(Icons.chevron_right_rounded, size: 14, color: scheme.onSurfaceVariant),
-            const Spacer(),
-            Text(
-              '模式与设置',
-              style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
-            ),
-          ],
+              const SizedBox(width: 6),
+              // 左组用 Expanded 独占剩余宽度，右侧的模型名自然被顶到最右。
+              // 原来是 Flexible(文字) + Spacer 两个 flex 各占一半，360dp 宽下
+              // 模式名只分到一半空间，会截成「DeepSeek · 未…」。
+              Expanded(
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        '${mode.shortLabel} · ${mode.status}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppType.monoSmall(color: scheme.onSurfaceVariant),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(Icons.chevron_right_rounded, size: 14, color: scheme.onSurfaceVariant),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              // 模型名可以是 `deepseek/deepseek-chat-v3.2-exp` 这种长串，必须能被
+              // 压缩（Flexible）并省略，否则在 360dp 宽上会把左半边的模式名挤没。
+              Flexible(
+                child: Text(
+                  trailing,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
+/// 发送键。两个状态：
+///
+/// - **空态**（无文字且无附件）：灰底半透明、图标减淡、点不动。空容器上有东西
+///   可点却没有反馈，比根本没有按钮更让人怀疑「是不是没点中」。
+/// - **激活态**：模式渐变 + 呼吸外发光。发光只做「有内容待发」的暗示，节奏取
+///   [AppMotion.breath]（2.4s 一个周期），慢到不抢注意力；系统要求减少动画时
+///   停在 alpha 0.25 的静止帧。
 class _SendButton extends StatefulWidget {
-  const _SendButton({required this.gradient, required this.onTap});
+  const _SendButton({required this.gradient, required this.active, required this.onTap});
 
   final List<Color> gradient;
+  final bool active;
   final VoidCallback onTap;
 
   @override
   State<_SendButton> createState() => _SendButtonState();
 }
 
-class _SendButtonState extends State<_SendButton> {
+class _SendButtonState extends State<_SendButton> with SingleTickerProviderStateMixin {
+  late final AnimationController _breath = AnimationController(
+    vsync: this,
+    duration: AppMotion.breath,
+  );
+
   var _pressed = false;
+
+  /// 呼吸是否真的在跑。停止时用静止帧 alpha 0.25（= 0.15 + 0.20 * 0.5）。
+  var _breathing = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncBreathing();
+  }
+
+  @override
+  void didUpdateWidget(_SendButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) _syncBreathing();
+  }
+
+  @override
+  void dispose() {
+    _breath.dispose();
+    super.dispose();
+  }
+
+  void _syncBreathing() {
+    // 只在激活态且系统没要求减少动画时循环；循环动画必须停帧，否则
+    // 「移除动画」设置下这圈光晕会一直亮着闪。
+    final wanted = widget.active && !AppMotion.reduced(context);
+    if (wanted == _breathing) return;
+    _breathing = wanted;
+    if (wanted) {
+      _breath.repeat();
+    } else {
+      _breath.stop();
+    }
+  }
+
+  /// 0..1 的正弦呼吸相位；不在跑时固定 0.5（对应 alpha 0.25）。
+  double get _breathPhase =>
+      _breathing ? 0.5 + 0.5 * math.sin(_breath.value * 2 * math.pi) : 0.5;
+
+  double get _glowAlpha => 0.15 + 0.20 * _breathPhase; // 0.15 → 0.35
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final active = widget.active;
+    final iconColor = active ? Colors.white : scheme.onSurfaceVariant.withValues(alpha: 0.5);
     return Semantics(
       button: true,
+      enabled: active,
       label: '发送',
       child: AnimatedScale(
-        scale: _pressed ? 0.92 : 1.0,
+        scale: _pressed && active ? 0.92 : 1.0,
         duration: AppMotion.press,
         curve: AppMotion.glide,
         child: GestureDetector(
-          onTapDown: (_) => setState(() => _pressed = true),
-          onTapCancel: () => setState(() => _pressed = false),
-          onTapUp: (_) => setState(() => _pressed = false),
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: AppMotion.emphasized,
-            curve: AppMotion.std,
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: LinearGradient(colors: widget.gradient),
+          // 空态直接把回调摘掉：点下去连按压动画都不会有，语义上是真的禁用。
+          onTapDown: active ? (_) => setState(() => _pressed = true) : null,
+          onTapCancel: active ? () => setState(() => _pressed = false) : null,
+          onTapUp: active ? (_) => setState(() => _pressed = false) : null,
+          onTap: active ? widget.onTap : null,
+          child: AnimatedBuilder(
+            animation: _breath,
+            builder: (context, child) => Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                // 外发光单独画在外层：内层的填充走隐式动画，不能让它每帧被重建。
+                boxShadow: active
+                    ? [
+                        BoxShadow(
+                          color: widget.gradient.last.withValues(alpha: _glowAlpha),
+                          blurRadius: 12,
+                          spreadRadius: 2,
+                        ),
+                      ]
+                    : null,
+              ),
+              child: child,
             ),
-            child: const Icon(Icons.arrow_upward_rounded, size: 20, color: Colors.white),
+            child: AnimatedContainer(
+              duration: AppMotion.of(context, AppMotion.emphasized),
+              curve: AppMotion.std,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: active ? LinearGradient(colors: widget.gradient) : null,
+                color: active ? null : scheme.onSurface.withValues(alpha: 0.12),
+              ),
+              child: Icon(Icons.arrow_upward_rounded, size: 20, color: iconColor),
+            ),
           ),
         ),
       ),
@@ -817,3 +2086,394 @@ class _ThinkingBubbleState extends State<_ThinkingBubble> with SingleTickerProvi
     );
   }
 }
+
+/// 附件菜单的「液态弹出」外壳。
+///
+/// 为什么自己拿一个 AnimationController 而不是 AnimatedSwitcher：
+/// 进场要 [AppMotion.standard]、退场要 [AppMotion.quick]，两者的时长不同，
+/// 而卸载时机必须等退场动画真的走完 —— 这个状态只有控制器能准确告诉我们。
+class _AttachmentMenu extends StatefulWidget {
+  const _AttachmentMenu({
+    required this.open,
+    required this.mode,
+    required this.available,
+    required this.menuHeight,
+    required this.cardKey,
+    required this.filesFull,
+    required this.onPickGallery,
+    required this.onPickCamera,
+    required this.onPickFiles,
+    required this.onDismissed,
+  });
+
+  /// 目标状态。false 时反向播放，播完回调 [onDismissed]。
+  final bool open;
+  final QyraMode mode;
+
+  /// 坞顶到屏幕顶的可用高度。null = 还没量到（首帧），此时不压高度。
+  final double? available;
+
+  /// 菜单上一轮实测高度。0 = 从未量到，用 [_menuHeightFallback]。
+  final double menuHeight;
+
+  /// 挂在 [_MenuCard] 上，用来实测菜单真实高度（随字号/字体 fallback 漂移）。
+  final GlobalKey cardKey;
+
+  /// 附件已达 9 个上限：只有「文件」这一项禁用。
+  final bool filesFull;
+  final VoidCallback onPickGallery;
+  final VoidCallback onPickCamera;
+  final VoidCallback onPickFiles;
+
+  /// 收起动画播完（或系统关闭动画、直接落位）时通知父级把菜单移出树。
+  final VoidCallback onDismissed;
+
+  /// 从未量到过高度时的保守上限。
+  ///
+  /// 173 = 12(卡片内边距 6×2) + 3×48(三项) + 9(分隔线 1 + 上下各 4) + 8(余量)。
+  /// 兜底宁大勿小：偏大只多出一次滚动，偏小是第三项被安全区吃掉。
+  static const double menuHeightFallback = 173;
+
+  @override
+  State<_AttachmentMenu> createState() => _AttachmentMenuState();
+}
+
+class _AttachmentMenuState extends State<_AttachmentMenu> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: AppMotion.standard,
+    reverseDuration: AppMotion.quick,
+  );
+
+  /// 进场快出慢停、退场慢起快走；透明度与缩放共用同一条曲线。
+  late final Animation<double> _curve = CurvedAnimation(
+    parent: _c,
+    curve: AppMotion.enter,
+    reverseCurve: AppMotion.exit,
+  );
+
+  /// 0.90 → 1.0 的缩放，锚在左下角：视觉上从「+」按钮那里长出来。
+  ///
+  /// 2.4 把起点从 0.85 收到 0.90：菜单项从两项变三项，整块变高了，同样的
+  /// 13% 收缩在视觉上就是「从很小长到很大」，过了。
+  late final Animation<double> _scale = Tween<double>(begin: 0.90, end: 1.0).animate(_curve);
+
+  var _notified = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _c.addStatusListener(_onStatus);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_AttachmentMenu oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.open != widget.open) _sync();
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && !widget.open) _notifyDismissed();
+  }
+
+  void _sync() {
+    if (AppMotion.reduced(context)) {
+      // 系统要求减少动画：不做过渡，直接落位。
+      _c.value = widget.open ? 1 : 0;
+      if (!widget.open) _notifyDismissed();
+      return;
+    }
+    if (widget.open) {
+      // 重新打开时把「已通知卸载」的闩复位，否则第二次收起不会再回调。
+      _notified = false;
+      _c.forward();
+    } else if (_c.value == 0) {
+      // 已经在 0：reverse() 是空操作，不会派发 dismissed（例如菜单被重建后
+      // 首帧就是收起状态），这里补一次通知，否则它会永远挂在树上。
+      _notifyDismissed();
+    } else {
+      _c.reverse();
+    }
+  }
+
+  /// 通知父级把菜单移出树。
+  ///
+  /// 时机很关键，`setState` 安不安全取决于当前处在帧的哪一段：
+  /// · 动画 status 回调发生在 `transientCallbacks`（帧首），此时通知父级，它的
+  ///   `setState` 会在**同一帧**的 build 里生效，菜单当场就没了，不少一帧；
+  /// · 而系统「移除动画」的路径是直接给 `controller.value` 赋值，会同步触发 status，
+  ///   那时正处在 build/布局阶段（`persistentCallbacks`），同步 setState 会抛
+  ///   "setState() called during build"，只能推迟到帧尾。
+  void _notifyDismissed() {
+    if (_notified) return;
+    _notified = true;
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onDismissed();
+      });
+    } else {
+      widget.onDismissed();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _curve,
+      builder: (context, child) => Transform.translate(
+        // 轻微上移 8dp，和气泡进场同一个距离，读起来才像同一套语言。
+        offset: Offset(0, AppMotion.rise * (1 - _curve.value)),
+        child: FadeTransition(
+          opacity: _curve,
+          child: ScaleTransition(
+            scale: _scale,
+            alignment: Alignment.bottomLeft,
+            child: child,
+          ),
+        ),
+      ),
+      child: _clamped(
+        _MenuCard(
+          key: widget.cardKey,
+          mode: widget.mode,
+          filesFull: widget.filesFull,
+          onPickGallery: widget.onPickGallery,
+          onPickCamera: widget.onPickCamera,
+          onPickFiles: widget.onPickFiles,
+        ),
+      ),
+    );
+  }
+
+  /// 上方空间不够时把菜单压成可滚动。
+  ///
+  /// 判定用**实测高度 + 8**，不写死常量：字号 1.5 时菜单能到 230dp，写死 173
+  /// 会把第三项裁掉。从未量到过（`menuHeight == 0`）才退到保守的 173。
+  Widget _clamped(Widget child) {
+    final available = widget.available;
+    // 量到 0 视为「没测到」，不要拿它去比 —— 否则 `available < 0 + 8` 恒假。
+    final needed = (widget.menuHeight > 0 ? widget.menuHeight : _AttachmentMenu.menuHeightFallback) + 8;
+    if (available == null || available >= needed) return child;
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: math.max(available, 96)),
+      child: SingleChildScrollView(child: child),
+    );
+  }
+}
+
+/// 毛玻璃菜单卡片。
+///
+/// 描边由 `GlassSurface` 自己的发丝线（0.8–1px，画在形状内侧）承担，不再额外套一层
+/// `Border.all` —— 两层细线叠在一起会出现「双环」，玻璃味立刻就没了。
+class _MenuCard extends StatelessWidget {
+  const _MenuCard({
+    super.key,
+    required this.mode,
+    required this.filesFull,
+    required this.onPickGallery,
+    required this.onPickCamera,
+    required this.onPickFiles,
+  });
+
+  final QyraMode mode;
+
+  /// 附件已达 9 个上限：只有「文件」这一项禁用。
+  ///
+  /// **注意这里没有 `picking`**：等待选择器返回时菜单项必须仍然可点（点了会给一句
+  /// 「正在等待选择器返回…」的回执）。把 `_picking` 写成禁入门，等于在宿主不回传
+  /// activity result（BUG-01）时把菜单锁死 —— 点了没反应比多点一次难受得多。
+  final bool filesFull;
+  final VoidCallback onPickGallery;
+  final VoidCallback onPickCamera;
+  final VoidCallback onPickFiles;
+
+  /// 基准宽度：够放下两行副标题不折行，又不至于在 320dp 窄屏上贴到右边缘。
+  static const double baseWidth = 240;
+
+  /// 上限文案。菜单禁用副标题与拖拽回执共用同一句，避免两处说法不一致。
+  static const String fullHint = '已达 9 个上限，先删掉几个';
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    // 大字号下 240dp 放不下一整行副标题，跟着 textScale 放宽；上限再被屏宽兜住，
+    // 免得在 320dp 窄屏 + 1.5 字号时把菜单顶出屏幕两侧。
+    final scale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.5).toDouble();
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final width = math.min(baseWidth * scale, math.max(screenWidth - 32, 160.0));
+    return SizedBox(
+      width: width,
+      child: GlassSurface(
+        tier: GlassTier.card,
+        borderRadius: AppShape.radiusLg,
+        padding: const EdgeInsets.all(6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _MenuTile(
+              icon: Icons.photo_library_rounded,
+              title: '相册 / 图片',
+              // 如实写「图片」：image_picker 选不了任意文件，文案不能承诺做不到的事。
+              subtitle: '从系统相册多选图片',
+              gradient: mode.gradient,
+              onTap: onPickGallery,
+            ),
+            _MenuTile(
+              icon: Icons.photo_camera_rounded,
+              title: '拍照',
+              subtitle: '调起相机，拍完加入附件',
+              gradient: mode.gradient,
+              onTap: onPickCamera,
+            ),
+            // 1dp 细分隔线：前两项是「拍 / 取图片」，第三项是「取任意文件」，
+            // 语义上换了一类，需要一道缝把它们分开。h8/v4 的外边距也计进了
+            // 菜单高度（12 + 3×48 + 分隔线 9 + 间距 8 = 173），别随手改。
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Container(height: 1, color: scheme.outline.withValues(alpha: 0.9)),
+            ),
+            _MenuTile(
+              icon: Icons.folder_open_rounded,
+              // 标题仍写「文件」：原因放副标题。标题变成「文件（已达 9 个上限）」
+              // 会在 170dp 里折行，把 tile 从 48 顶到 60 以上。
+              title: '文件',
+              subtitle: filesFull ? fullHint : '文档 / 代码 / 压缩包，最多 9 个',
+              gradient: mode.gradient,
+              enabled: !filesFull,
+              onTap: onPickFiles,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 菜单项：图标块 + 标题 + 副标题。
+///
+/// 不用 InkWell：水波纹画在最近的 Material 上，而那一层在玻璃下面，被模糊和
+/// 半透明填充挡住，等于没有反馈。这里用手写的按压底色，跟玻璃材质对得上。
+class _MenuTile extends StatefulWidget {
+  const _MenuTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.gradient,
+    required this.onTap,
+    this.enabled = true,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final List<Color> gradient;
+  final VoidCallback onTap;
+
+  /// 禁用态：整项 0.45 透明、`onTap` 摘掉、读屏标 `enabled: false`。
+  ///
+  /// 只降透明度而不是换一套配色：菜单项本来就是「图标块 + 两行字」，换色会让
+  /// 禁用项看起来像另一个控件，而它只是暂时不可用。
+  final bool enabled;
+
+  @override
+  State<_MenuTile> createState() => _MenuTileState();
+}
+
+class _MenuTileState extends State<_MenuTile> {
+  var _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final enabled = widget.enabled;
+    // 禁用态四值（不是整体降 alpha）：标题 0.45 保住 4.5:1，副标题保持 100%
+    // 才读得出「为什么不能点」，图标块去渐变改实底 —— 渐变只降 alpha 会变成
+    // 一块半亮的紫，看着仍然像可以点。
+    final titleColor = enabled ? scheme.onSurface : scheme.onSurface.withValues(alpha: 0.45);
+    final subtitleColor = scheme.onSurfaceVariant;
+    final blockColor = enabled ? null : scheme.onSurface.withValues(alpha: 0.10);
+    final iconColor = enabled ? Colors.white : scheme.onSurfaceVariant.withValues(alpha: 0.55);
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: widget.title,
+      hint: widget.subtitle,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
+        onTapCancel: enabled ? () => setState(() => _pressed = false) : null,
+        onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
+        // 禁用时摘掉回调：点下去连按压动画都不该有，语义上才是真的不可用。
+        onTap: enabled ? widget.onTap : null,
+        child: AnimatedContainer(
+          duration: AppMotion.press,
+          curve: AppMotion.glide,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: AppShape.radiusSm,
+            color: _pressed ? scheme.onSurface.withValues(alpha: 0.07) : Colors.transparent,
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  borderRadius: AppShape.radiusSm,
+                  color: blockColor,
+                  gradient: blockColor == null ? LinearGradient(colors: widget.gradient) : null,
+                ),
+                child: Icon(widget.icon, size: 17, color: iconColor),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      // 必须锁行高：不设 height 时 SkParagraph 取各 run 字体度量的
+                      // 最大值，`相册 / 图片` 这类中英混排会走 CJK fallback
+                      // （ascent+descent ≈ 1.4em），两行从 29.1dp 涨到 34.6dp，
+                      // 超过图标块的 32dp → tile 从 48 变 51、菜单从 165 变 177，
+                      // 溢出兜底阈值 173 当场失效，第三项被安全区裁掉。
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.15,
+                        fontWeight: FontWeight.w500,
+                        color: titleColor,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      widget.subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 10.5, height: 1.15, color: subtitleColor),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+

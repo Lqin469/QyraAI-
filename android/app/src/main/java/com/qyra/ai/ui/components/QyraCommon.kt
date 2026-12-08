@@ -1,6 +1,9 @@
 package com.qyra.ai.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +16,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -21,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -30,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qyra.ai.ui.QyraMode
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
 import kotlin.math.cos
@@ -192,5 +200,75 @@ fun QyraKeyValue(key: String, value: String, valueColor: Color = MaterialTheme.c
             fontFamily = MonoFont,
             color = valueColor,
         )
+    }
+}
+
+/**
+ * 运行模式单选行：左侧色条 + 名称 + 真实状态 + 说明 + 选中对勾。
+ *
+ * 为什么做成公共组件：2.3 起「运行模式」从设置页搬进「模型与参数」面板，
+ * 而两处（以及将来的引导页）都必须是**同一个**视觉，复制一份就一定会走样。
+ * 选中态只加描边与浅底、不整行染色 —— 模式色已经用在顶栏和气泡上了。
+ */
+@Composable
+fun QyraModeOption(mode: QyraMode, selected: Boolean, onSelect: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect),
+        shape = RoundedCornerShape(QyraTokens.RadiusSm),
+        color = if (selected) {
+            scheme.surfaceVariant.copy(alpha = 0.55f)
+        } else {
+            Color.Transparent
+        },
+        border = BorderStroke(
+            0.8.dp,
+            if (selected) mode.colors.last().copy(alpha = 0.7f) else scheme.outline,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = QyraTokens.GapMd, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // 左侧色条：模式色的最小化表达，比整行染色克制。
+            Box(
+                modifier = Modifier
+                    .size(width = 4.dp, height = 30.dp)
+                    .background(Brush.linearGradient(mode.colors), RoundedCornerShape(2.dp)),
+            )
+            Spacer(Modifier.width(QyraTokens.GapMd))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = mode.label,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = scheme.onSurface,
+                    )
+                    Spacer(Modifier.width(QyraTokens.GapSm))
+                    Text(
+                        text = mode.status,
+                        fontFamily = MonoFont,
+                        fontSize = 10.5.sp,
+                        color = QyraTokens.Warn,
+                    )
+                }
+                Text(
+                    text = mode.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+            if (selected) {
+                Icon(
+                    Icons.Rounded.CheckCircle,
+                    contentDescription = "已选中",
+                    modifier = Modifier.size(18.dp),
+                    tint = mode.colors.last(),
+                )
+            }
+        }
     }
 }
