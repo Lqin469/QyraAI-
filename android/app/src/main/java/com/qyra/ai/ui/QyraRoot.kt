@@ -4,6 +4,7 @@ import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,7 +14,11 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -21,50 +26,76 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selectableGroup
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.components.QyraBrandMark
@@ -76,15 +107,22 @@ import com.qyra.ai.ui.screens.TerminalScreen
 import com.qyra.ai.ui.screens.WorkspaceScreen
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
+import com.qyra.ai.ui.theme.qyraSurfaceIsLight
 import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.android.RenderMode
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * 顶部导航的四个 Tab（2.2）。
  *
- * 与 2.1 的差别：这些页面原来藏在对话页的输入容器里，现在**统一收到顶部导航栏**，
+ * 与 2.1 的差别：这些页面原来藏在对话页的输入容器里，2.2 起**统一收进导航壳**，
  * 成为同一层级的平级入口；对话页仍是最左、默认选中的第一个。
+ *
+ * 2.4：Tab 从顶栏第二行搬进侧栏抽屉（顶栏那 52dp 让给模式切换与状态），
+ * 但四个 Tab 本身、顺序、默认选中都没变 —— 只是换个地方点。
  */
 enum class QyraTab(val id: String, val label: String, val icon: ImageVector) {
     Chat("chat", "对话", Icons.Rounded.Forum),
@@ -102,10 +140,21 @@ enum class QyraTab(val id: String, val label: String, val icon: ImageVector) {
  *
  * 2.3 起在「模型与参数」面板里切换：切换后立刻通知 Flutter 换配色，
  * 并由宿主写入本机配置，重启后保持上次的选择。
+ *
+ * 2.4 起加了 [short]：顶栏的分段只有 152dp 宽、两格各约 72dp，
+ * 「内置 DeepSeek」在这个格子里 12sp 就要 80dp，必被截；面板里还是用完整 [label]，
+ * 顶栏这种"一格一个模式"的地方用短名。两处都指同一个模式，不存在第二份语义。
  */
-enum class QyraMode(val id: String, val label: String, val status: String, val detail: String) {
-    DeepSeek("deepseek", "内置 DeepSeek", "未接入", "不落地容器，模型与推理都在应用内置引擎里"),
-    AiQyll("aiqyll", "AiQyll", "未接管", "交给 Alpine 容器、终端或远程主机执行");
+enum class QyraMode(
+    val id: String,
+    val label: String,
+    val status: String,
+    val detail: String,
+    /** 顶栏分段 / 状态胶囊用的短名。 */
+    val short: String,
+) {
+    DeepSeek("deepseek", "内置 DeepSeek", "未接入", "不落地容器，模型与推理都在应用内置引擎里", "DeepSeek"),
+    AiQyll("aiqyll", "AiQyll", "未接管", "交给 Alpine 容器、终端或远程主机执行", "AiQyll");
 
     val colors: List<Color>
         get() = when (this) {
@@ -135,13 +184,16 @@ enum class QyraPanel(val id: String) {
 }
 
 /**
- * 应用根（2.3 导航重构）。
+ * 应用根（2.4 外壳重构）。
  *
- * 结构：**顶部统一导航栏 + 侧边栏 + 内容区 + 两个覆盖面板**。
- * · 手机：侧边栏是抽屉（菜单按钮 / 左缘滑出），顶部导航栏承担 Tab 切换；
- * · 平板：侧边栏常驻 264dp，顶部导航栏仍保留（分组入口与设置都可达）。
+ * 结构：**一行浮顶栏 + 三段抽屉 + 内容区 + 两个覆盖面板**。
+ * · 手机：侧栏是 300dp 抽屉（菜单按钮 / 左缘滑出），Tab 只在抽屉里；
+ * · 平板：侧栏常驻 264dp，顶栏内容收在 860dp 内居中。
  *
- * 面板不是 Tab —— 顶部右上的齿轮、侧边栏「配置」组、对话页状态行三处都能打开，
+ * Tab 从顶栏撤到抽屉，是因为顶栏那 52dp 要优先给"模式切换 + 状态"这两个
+ * **当前上下文**；页面导航是"换个地方"，属于低频，抽屉里点一下就走。
+ *
+ * 面板不是 Tab —— 抽屉底部快捷卡、对话页状态行、顶栏状态胶囊三处都能打开，
  * 保证响应式两档下入口都可用。
  */
 @Composable
@@ -160,6 +212,72 @@ fun QyraRoot(
     onConfigSave: (QyraConfig) -> Unit,
 ) {
     var drawerOpen by remember { mutableStateOf(false) }
+
+    // 「会话」这些入口还没有后端，点了必须给一句实话。
+    // 用 Snackbar 而不是 Toast：Toast 在主线程之外排队、还会盖住底部输入区，
+    // 而 Snackbar 就在壳层里，跟随窗口内边距，深浅色都跟着主题走。
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val notice: (String) -> Unit = remember(scope, snackbarHostState) {
+        { message -> scope.launch { snackbarHostState.showSnackbar(message) } }
+    }
+
+    // --------------------------- ⊕：清空演示对话 ---------------------------
+    //
+    // 宿主没有消息状态（消息全在 Dart 里），所以拿不到"空/非空"和"N 条"。
+    // 于是切成两半：
+    // · 宿主 → Dart：点 ⊕ 就发 clearSession，空会话由 Dart 自己忽略（不做死按钮）；
+    // · Dart → 宿主：真清了东西之后回一个 cleared(count)，回执由壳层画
+    //   （画在壳层才能压住顶栏下沿那道 8dp，也才能吃到 Compose 的 liveRegion）。
+    //
+    // 为什么新建两个 MethodChannel 而不是改 MainActivity：主通道 "qyra/host" 的方向是
+    // Dart→宿主，宿主收不到回调；而 MainActivity 的通道逻辑本轮冻结（不许动）。
+    // 同一个 messenger 上按名字建通道不会互相顶掉（同名才会），所以：
+    // · 出去的 clearSession 复用 "qyra/host" 这个名字 → 落到 Dart 已有的 handler 上；
+    // · 回来的 cleared 走新名字 "qyra/session" → 只由这里接，不碰既有 handler。
+    val hostChannel = remember(engine) {
+        MethodChannel(engine.dartExecutor.binaryMessenger, HOST_CHANNEL)
+    }
+    val clearSession: () -> Unit = remember(hostChannel) {
+        // 没有结果回调：Dart 接没接、清没清，由 cleared 那条回来才算数。
+        { hostChannel.invokeMethod("clearSession", null) }
+    }
+
+    // 回执文字 + 可见性分开两个状态：
+    // · 文字留着 → 淡出那 240ms 里胶囊里还是有字的，不会"空着淡出"闪一下；
+    // · 淡出结束后才把文字清空 → 读屏不会在树上摸到一条看不见的旧文案。
+    var receipt by remember { mutableStateOf("") }
+    var receiptVisible by remember { mutableStateOf(false) }
+    DisposableEffect(engine) {
+        val sessionChannel = MethodChannel(engine.dartExecutor.binaryMessenger, SESSION_CHANNEL)
+        sessionChannel.setMethodCallHandler { call, result ->
+            if (call.method == "cleared") {
+                // 用 Number 收再转 Int，而不是直接 argument<Int>()：
+                // StandardMessageCodec 对放得进 32 位的整数给 Integer、放不进给 Long，
+                // 直接要 Int 在极端情况下会 ClassCastException 把结果回调打崩。
+                val count = (call.argument<Any>("count") as? Number)?.toInt() ?: 0
+                // count = 0 说明 Dart 那边本来就是空的（它自己忽略了），此时不弹：
+                // 弹一条"0 条未保存"只会让人怀疑刚才点了个什么。
+                if (count > 0) receipt = "已开始新对话 · $count 条未保存"
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
+        }
+        onDispose { sessionChannel.setMethodCallHandler(null) }
+    }
+    // 2.4s 而不是 2.0s：13 字按中文读屏 5–6 字/秒要 2.2s 才念完，toast 又不能重读，
+    // 2.0s 必截断（WCAG 2.2.1）。进 160 / 出 240，可见总计 2.8s。
+    LaunchedEffect(receipt) {
+        if (receipt.isNotEmpty()) {
+            receiptVisible = true
+            delay(RECEIPT_STAY_MS)
+            receiptVisible = false
+            // 等淡出走完再清文字（StandardMs = 240），否则胶囊会空着消失。
+            delay(QyraTokens.StandardMs.toLong())
+            receipt = ""
+        }
+    }
 
     // 返回键优先级：面板 → 侧边栏 → 交给系统（退出）。面板必须优先，否则在面板里
     // 按返回会直接退出应用，参数还没保存就丢了。
@@ -184,22 +302,23 @@ fun QyraRoot(
                     onTab = onTabChange,
                     onConfig = { onPanelChange(QyraPanel.Config) },
                     onSettings = { onPanelChange(QyraPanel.Settings) },
+                    onNewSession = clearSession,
+                    onNotice = notice,
                     modifier = Modifier
+                        // 264 是平板常驻档的定稿值，故意和手机抽屉的 300 不同：
+                        // 常驻侧栏吃的是内容区宽度，能省就省。
                         .width(264.dp)
                         .fillMaxHeight(),
                 )
-                VerticalDividerLine()
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
                 TopNavBar(
-                    tab = tab,
                     mode = mode,
                     tablet = tablet,
-                    onTab = onTabChange,
+                    onModeChange = onModeChange,
                     onMenu = { drawerOpen = true },
-                    // 齿轮直接进「模型与参数」：它才是高频调整的那个，设置页是低频的。
-                    onConfig = { onPanelChange(QyraPanel.Config) },
+                    onNewSession = clearSession,
                 )
                 TabContent(
                     engine = engine,
@@ -245,13 +364,37 @@ fun QyraRoot(
                         drawerOpen = false
                         onPanelChange(QyraPanel.Settings)
                     },
+                    // 抽屉里的「＋ 新对话」是真动作：先发 clearSession，再收起抽屉
+                    // （回执浮在顶栏下沿，抽屉不收起来就把回执盖住了）。
+                    onNewSession = {
+                        clearSession()
+                        drawerOpen = false
+                    },
+                    onNotice = notice,
                     modifier = Modifier
-                        .width(280.dp)
+                        .width(QyraTokens.DrawerW)
                         .fillMaxHeight(),
-                    opaque = true,
                 )
             }
         }
+
+        // ⊕ 回执：顶栏下沿 8dp、水平居中。容器**常驻树上**（不是 if(visible) 增删）：
+        // 部分 TalkBack 只在"节点已存在、文字变化"时才播报，插入即显示再摘掉的话，
+        // 最坏结果是视觉闪了一下、读屏一声不响 —— 而这条恰好是本方案里唯一
+        // "视觉有、听觉无"的信息。所以这里只切文字与 alpha，节点本身不增删。
+        val receiptAlpha = animateFloatAsState(
+            targetValue = if (receiptVisible) 1f else 0f,
+            // 进 160（QuickMs）/ 出 240（StandardMs）：出现要利落，消失要收敛。
+            animationSpec = tween(if (receiptVisible) QyraTokens.QuickMs else QyraTokens.StandardMs),
+            label = "receiptAlpha",
+        )
+        val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        SessionReceipt(
+            text = receipt,
+            alpha = receiptAlpha.value,
+            topInset = statusTop,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
 
         // 设置覆盖页：盖住导航与内容，返回箭头/返回键关闭。
         AnimatedContent(
@@ -298,134 +441,383 @@ fun QyraRoot(
             onSave = onConfigSave,
             onClose = { onPanelChange(null) },
         )
+
+        // 放在最后 = 画在最上层：面板开着的时候点"未接入"的入口，提示也要看得见。
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(QyraTokens.GapLg),
+        )
     }
 }
 
 /**
- * 顶部统一导航栏：一行是「菜单 + 字标 + 参数」，一行是 Tab 标签。
+ * 顶栏材质：白 6% 填充 + 白 8% 发丝线（深色档）。
  *
- * 分两行的原因：手机 360dp 宽下把菜单、四个 Tab、设置塞进一行会挤成一坨；
- * 分成"身份/全局操作"与"页面切换"两层，层级更清楚，也和 dsh-Go 的顶栏一致。
+ * 为什么不用模糊表达层级：深色底（#0B0E14）上是静态渐变，模糊每帧采样换不来任何信息。
+ * 一格"半透明白 + 一道 0.8dp 边"就够把控件从渐变里托起来。
  *
- * 2.3：右上角从"设置"改成"模型与参数"（同一个齿轮图标）。高频调整的是模型与
- * 采样参数，设置页（外观 / 关于）是低频的，降级到侧边栏入口。
+ * 为什么必须分深浅两档（不能一套 alpha 硬套）：浅色页面底色 #F6F7FB 上，
+ * 白 6% 叠出来和页面差 1.02:1 —— 控件等于消失。所以：
+ * · 深色：fill 白 .06 / 线 白 .08 / **0 投影**（深底投影对比≈0，只会糊边）
+ * · 浅色：fill 白 .90 / 线 onSurface .10 / **2dp 投影**
+ * 浅色下边界由"比页面更白 + 投影"共同承担；不追求把描边做到 3:1
+ * （那要 onSurface .50，实线边框，玻璃感全没了）。
+ *
+ * 做成 Modifier 扩展而不是 Composable 包装：调用点要自己决定圆角和高宽，
+ * 包一层 Box 反而会把尺寸约束搞成两层。
+ */
+@Composable
+private fun Modifier.pillPanel(
+    shape: Shape,
+    /** 传 null 走主题默认；只有"回执胶囊"这类需要比 pill 厚一档的才自己指定。 */
+    fill: Color? = null,
+    hairline: Color? = null,
+): Modifier {
+    val light = qyraSurfaceIsLight()
+    val fillColor = fill ?: if (light) Color.White.copy(alpha = 0.90f) else Color.White.copy(alpha = 0.06f)
+    val lineColor = hairline ?: hairlineColor()
+    return this
+        // 先投影再 clip：投影是画在形状外面的，clip 之后加就看不见了。
+        .then(if (light) Modifier.shadow(elevation = 2.dp, shape = shape) else Modifier)
+        .clip(shape)
+        .background(fillColor, shape)
+        .border(0.8.dp, lineColor, shape)
+}
+
+/**
+ * 发丝线颜色（分隔线、抽屉右缘那道 1dp 都用它）。
+ *
+ * 深色用白 8%，浅色必须换成 `onSurface@10%` —— 白线画在白底上什么都看不见，
+ * 这和 pill 填充分档是同一件事：alpha 材质的颜色方向必须跟着底色翻。
+ */
+@Composable
+private fun hairlineColor(): Color = if (qyraSurfaceIsLight()) {
+    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
+} else {
+    Color.White.copy(alpha = 0.08f)
+}
+
+/**
+ * 顶部导航：**一行 52dp 浮控件**，不铺背景。
+ *
+ * 2.4 把原来的两行（48dp 身份行 + Tab 胶囊行 + 分隔线 ≈ 95dp）压成一行，
+ * 省下的 43dp 全给内容区。顶栏只留"此刻最常动的两件事"：侧栏、模式切换，
+ * 加一颗 ⊕（清空演示对话）。
+ *
+ * 品牌 mark + 字标（26 + 8 + 17sp ≈ 98dp）被删掉 —— 它们是分段能挤进顶栏的唯一预算来源；
+ * 品牌在抽屉顶部、设置页头部、启动图标都还有露出，顶栏不再重复一遍。
+ *
+ * 2.4 第二次收敛：顶栏那颗状态胶囊**删掉** —— 同一句"未接入/未接管"一屏出现三次
+ * 是文案疲劳，读屏还会连听三遍。状态只在对话页 Dock 的胶囊上出现（那里同时是
+ * 「模型与参数」入口，用户真正会看的位置）。于是这一行的固定宽度落到 260dp：
+ * 12+34+8+152+…+34+12，320dp 的屏也放得下，不需要任何窄屏退化分支。
+ *
+ * 也不能用 Scaffold / 带背景的容器：顶栏是"浮"在页面渐变上的，一旦有矩形底色，
+ * 渐变上方会切出一条硬边，整个玻璃感就破了。
  */
 @Composable
 private fun TopNavBar(
-    tab: QyraTab,
     mode: QyraMode,
     tablet: Boolean,
-    onTab: (QyraTab) -> Unit,
+    onModeChange: (QyraMode) -> Unit,
     onMenu: () -> Unit,
-    onConfig: () -> Unit,
+    onNewSession: () -> Unit,
 ) {
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.72f)),
+            .windowInsetsPadding(WindowInsets.statusBars),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .padding(start = QyraTokens.GapXs, end = QyraTokens.GapSm),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (!tablet) {
-                TopIconButton(Icons.Rounded.Menu, "打开侧边栏", onMenu)
-            }
-            Spacer(Modifier.width(if (tablet) QyraTokens.GapLg else QyraTokens.GapXs))
-            QyraBrandMark(size = 26.dp)
-            Spacer(Modifier.width(QyraTokens.GapSm))
-            BrandWordmark()
-            Spacer(Modifier.weight(1f))
-            TopIconButton(Icons.Rounded.Settings, "模型与参数", onConfig)
-        }
+        // 平板：内容宽收到 860 并居中，控件尺寸一个不改 —— 宽屏上只是两侧留白变多。
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+            Row(
+                modifier = Modifier
+                    // widthIn 必须在 fillMaxWidth 之前：先夹住 max 约束，fill 再吃掉它。
+                    // 反过来（fill 在前）min = max = 父宽，860 会被 min 顶掉，等于没夹。
+                    .widthIn(max = QyraTokens.MaxContentWidth)
+                    .fillMaxWidth()
+                    .height(QyraTokens.BarHeight)
+                    // 左右都是 12 而不是 16：圆钮热区比视觉宽 4dp（见 TopIconButton），
+                    // 12 + 4 = 视觉上距屏幕边 16 —— 热区可以外扩，观感不能缩水。
+                    .padding(horizontal = QyraTokens.GapMd),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 平板侧栏常驻，菜单按钮无事可做 —— 留着就是一颗点了没反应的钮。
+                if (!tablet) {
+                    TopIconButton(Icons.Rounded.Menu, "打开侧边栏", onMenu)
+                    Spacer(Modifier.width(QyraTokens.GapXs))
+                }
 
-        // Tab 行：选中项带品牌渐变底；窄屏下等分，不截断。
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = QyraTokens.GapMd, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(QyraTokens.GapXs),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            QyraTab.entries.forEach { t ->
-                TabPill(
-                    tab = t,
-                    selected = t == tab,
-                    mode = mode,
-                    onClick = { onTab(t) },
-                    // 手机等分（一屏放得下四个），平板按内容宽左对齐，不拉成四条大色块。
-                    modifier = if (tablet) Modifier else Modifier.weight(1f),
+                // 分段：上限 152，宽屏上恒为 152；只有极窄屏（<300dp）才会被 weight 压到更小。
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    ModeSegment(
+                        mode = mode,
+                        onModeChange = onModeChange,
+                        modifier = Modifier
+                            .widthIn(max = 152.dp)
+                            .fillMaxWidth(),
+                    )
+                }
+
+                // 4dp 补的是 ⊕ 热区向左的外扩，视觉间隙才是 8dp。
+                Spacer(Modifier.width(QyraTokens.GapXs))
+                TopIconButton(
+                    icon = Icons.Rounded.Add,
+                    label = "新建会话",
+                    onClick = onNewSession,
+                    // 状态色不用 onSurface：这颗钮是"做一件事"，不是"当前在哪"，
+                    // 比菜单钮低半档，也和对话页的动作色一致。
+                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    // Compose 没有 Flutter 的 hint 槽位，最接近的是 stateDescription：
+                    // 读屏念成"新建会话，演示数据，不保存历史，按钮"。
+                    hint = "演示数据，不保存历史",
+                    scaleOnPress = true,
                 )
             }
         }
-        Spacer(Modifier.height(QyraTokens.GapSm))
-        HorizontalDivider(
-            thickness = 0.8.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-        )
     }
 }
 
-/** 单个 Tab：选中时渐变底 + 白字，未选中透明底 + 次要色，340ms 过渡。 */
+/**
+ * 模式分段：两格等宽，高亮块靠 tween 滑过去。
+ *
+ * 轨道高 34、圆角 10、内距 4 —— 和沐云杪那颗「常规|AI」同一套骨架，
+ * 只是把选项换成 Qyra 自己的两个执行模式。字号 12sp **定死**：顶栏总共 52dp，
+ * 一降字号就和状态胶囊的 12sp 打架，层级反而更糊。
+ *
+ * 为什么用"滑动的实心块"而不是"两格各自淡入淡出"：模式切换本质是空间位移（左→右），
+ * 用位移表达，用户能看懂"我把档位拨过去了"。
+ */
 @Composable
-private fun TabPill(
-    tab: QyraTab,
-    selected: Boolean,
+private fun ModeSegment(
     mode: QyraMode,
-    onClick: () -> Unit,
+    onModeChange: (QyraMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    // 选中色跟当前模式走：DeepSeek 紫蓝 / AiQyll 青绿。
-    val bg = if (selected) {
-        Brush.linearGradient(mode.colors)
-    } else {
-        Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
-    }
-    Row(
+    val modes = QyraMode.entries
+    val cellShape = RoundedCornerShape(QyraTokens.RadiusSm - 4.dp)
+    BoxWithConstraints(
         modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(bg)
-            .clickable(onClick = onClick)
-            // 横向内边距必须在：手机靠 weight 撑开，平板按内容宽时全靠它撑出胶囊形。
-            // 8dp 而不是 12：360dp 宽（wm density 480）下四个 Tab 等分，每个只剩 81dp，
-            // 12dp 会把「工作台」挤成「工作」（BUG-02）。
-            .padding(horizontal = 8.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
+            .height(QyraTokens.Ctrl)
+            .pillPanel(RoundedCornerShape(QyraTokens.RadiusSm))
+            // 内距 4：高亮块四周留出 4dp 的轨道，视觉上像"凹槽里的一块滑块"。
+            .padding(QyraTokens.GapXs),
     ) {
-        Icon(
-            imageVector = tab.icon,
-            contentDescription = null,
-            modifier = Modifier.size(14.dp),
-            tint = if (selected) Color.White else scheme.onSurfaceVariant,
+        // padding 之后的 maxWidth 就是轨道内宽，除以格数即每格宽（2 格）。
+        val cell = maxWidth / modes.size
+        val target = modes.indexOf(mode).coerceAtLeast(0)
+        // 240ms = StandardMs，和抽屉、Tab 过场同一档；比 340ms 短，因为位移只有 60dp 左右，
+        // 再慢就显得黏手。
+        val slide = animateFloatAsState(
+            targetValue = target.toFloat(),
+            animationSpec = tween(QyraTokens.StandardMs),
+            label = "modeSlide",
         )
-        Spacer(Modifier.width(4.dp))
+        Box(
+            modifier = Modifier
+                .width(cell)
+                .fillMaxHeight()
+                .offset(x = cell * slide.value)
+                .clip(cellShape)
+                .background(Brush.linearGradient(mode.colors)),
+        )
+        // selectableGroup：读屏会把两格当成"一组单选"，先说"1/2、2/2"再念名字，
+        // 否则两个独立的 Tab 听起来像两个互不相干的按钮。
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .semantics { selectableGroup() },
+        ) {
+            modes.forEachIndexed { index, m ->
+                val selected = m == mode
+                // 语义串 = 名字 + 状态（选中那格再带序号）：状态**只在语义层**，不占宽度。
+                // 理由：分段是跨四个 Tab 都可见的唯一状态出口 —— 工作台/终端页内有各自的状态，
+                // 切到会话页就什么都没有了。视觉上省掉的这几个字，读屏不能再省。
+                // 「已选中」没写进这里：`selected = true` 已经会让读屏念一遍，
+                // 写进 description 会变成"已选中，已选中，标签页"。
+                val spoken = if (selected) {
+                    "${m.short}，${m.status}，${index + 1}/${modes.size}"
+                } else {
+                    "${m.short}，${m.status}"
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(cellShape)
+                        .clickable(
+                            role = Role.Tab,
+                            // 读屏只在"切换"时说完整句；已选中的那格没有动作，不给假动作名。
+                            onClickLabel = if (selected) null else "切换到 ${m.short} 模式",
+                            // 点已选中的格不产生任何状态变更：onModeChange 会顺手把整包
+                            // config 推给 Flutter，白跑一趟还会让对话页重绘一次。
+                            onClick = { if (!selected) onModeChange(m) },
+                        )
+                        .semantics {
+                            this.selected = selected
+                            // 设了 description 就用它顶掉下面 Text 的语义，避免"DeepSeek"被念两遍。
+                            contentDescription = spoken
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        // 视觉仍是短名：状态不占宽度，格子里写全「DeepSeek · 未接入」会立刻被 ellipsis。
+                        text = m.short,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * ⊕ 的回执胶囊（2.4）：顶栏下沿 8dp、水平居中、高 32、Stadium、13sp 无图标。
+ *
+ * 材质刻意只比状态胶囊「厚 2%」（fill 白 .10 / 线 白 .12）：事件与属性要有层级差，
+ * 但不该换色 —— 换色会让人以为是第二种状态。
+ *
+ * 两个实现要点（错了这条就白做）：
+ * 1. **容器常驻树上**：liveRegion 在节点插入的同一帧不一定触发朗读，部分 TalkBack
+ *    只在"节点已存在、文字变化"时播报。所以这里永远画一个节点，只切文字与 alpha，
+ *    不用 `if (visible)` 增删。不可见时 alpha = 0、文字 = ""，不占布局以外的任何东西。
+ * 2. **视觉串与语义串是同一个 String**：不给外层设 contentDescription / label
+ *    （多数读屏会连内层 Text 一起念，2.4s 内念两句等于什么都没听清）。
+ *    mergeDescendants 把 Text 并进这个 liveRegion 节点，文字一变就播报。
+ */
+@Composable
+private fun SessionReceipt(
+    text: String,
+    alpha: Float,
+    topInset: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val light = qyraSurfaceIsLight()
+    Box(
+        modifier = modifier
+            // 顶栏总高 = 状态栏内边距 + 52，回执挂在它下沿 8dp。
+            .padding(top = topInset + QyraTokens.BarHeight + QyraTokens.GapSm)
+            // 进：从下方 4dp 浮上来；出：往下 4dp 沉回去。位移跟着 alpha 走，一个动画两件事。
+            .offset(y = 4.dp * (1f - alpha))
+            .alpha(alpha)
+            .height(32.dp)
+            .pillPanel(
+                shape = CircleShape,
+                // 只比 pill 厚一档，深浅两档的"厚"用同一套相对关系表达：
+                // 深色 .06 → .10（+4%），浅色 .90 → .98（+8% 的白，方向一样是"更实"）。
+                fill = if (light) Color.White.copy(alpha = 0.98f) else Color.White.copy(alpha = 0.10f),
+                hairline = if (light) {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+                } else {
+                    Color.White.copy(alpha = 0.12f)
+                },
+            )
+            .padding(horizontal = QyraTokens.GapMd)
+            // 语义要挂在**常驻**的这颗节点上，而不是里面的 Text。
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        contentAlignment = Alignment.Center,
+    ) {
         Text(
-            text = tab.label,
-            fontSize = 12.5.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) Color.White else scheme.onSurfaceVariant,
+            text = text,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            // 兜底：万一将来加第五个 Tab 或语言变长，宁可省略也不要截半个字。
             softWrap = false,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
 /**
- * 侧边栏：分组承载主要入口。
+ * 顶栏圆钮：视觉 34dp，热区 42×44。
  *
- * 刻意只分两档 —— 「主要」放四个 Tab，「配置」放设置 / 关于。
- * 组再多就变成菜单树，和"手机上一屏能看完"的目标冲突。
+ * 为什么横向只外扩 4dp：相邻控件的中心距是 34 + 8 = 42dp。热区若做成 44 宽，
+ * 两颗圆钮就会互相压 2dp —— 点在缝上算谁的说不清（这是"零重叠"的硬要求）。
+ * 42 宽刚好首尾相接；垂直方向顶栏有富余，扩到 44，把 34dp 的视觉目标抬到接近
+ * 44 的可点高度。
  *
- * 2.3： 「模型与参数」从「配置」组里搬到最底部的快捷卡（贴着自己的当前模型名），
- * 组内只剩低频的「设置」「关于与来源」；高频调整的动作放在拇指自然落点附近。
+ * [scaleOnPress]：按压 scale 0.92 / 90ms。只给"做事"的钮用（⊕）；
+ * 菜单给按压反馈会抢注意力，而且它开的是抽屉，抽屉本身已经在动。
+ * 注意：缩放加在视觉层，热区不变 —— 热区跟着缩会让手指边缘点击落空。
+ */
+@Composable
+private fun TopIconButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    iconTint: Color = MaterialTheme.colorScheme.onSurface,
+    /** 最接近 Flutter `hint` 的口径：读屏在动作名之后补一句说明。 */
+    hint: String? = null,
+    scaleOnPress: Boolean = false,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (scaleOnPress && pressed) 0.92f else 1f,
+        animationSpec = tween(QyraTokens.PressMs),
+        label = "ctrlPress",
+    )
+    Box(
+        modifier = Modifier
+            .size(width = 42.dp, height = 44.dp)
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            // 动作名留在 Icon 的 contentDescription 上（读屏先说"新建会话，按钮"），
+            // 这里只往 stateDescription 里补"演示数据"这类说明 —— 参数命名故意不叫
+            // stateDescription，免得和属性同名，`this.stateDescription = stateDescription`
+            // 变成自赋值、提示永远不生效。
+            .semantics {
+                if (hint != null) stateDescription = hint
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        // 视觉层比热区小一圈：34 的圆 + pill 材质，可点范围不改变控件观感尺寸。
+        Box(
+            modifier = Modifier
+                .size(QyraTokens.Ctrl)
+                .scale(scale)
+                .pillPanel(CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                modifier = Modifier.size(QyraTokens.CtrlIcon),
+                tint = iconTint,
+            )
+        }
+    }
+}
+
+/** 会话行数据。文字都是宿主给的，侧栏只负责排；[type] 是"单轮/多轮/工具"这类副标题。 */
+private data class QyraSession(val title: String, val type: String)
+
+/**
+ * 侧边栏 / 抽屉 —— **同一套组合函数，两档只差宽度**（手机 300dp 抽屉、平板 264dp 常驻）。
+ *
+ * 三段：**品牌 + Tab + 搜索**（去哪）/ **会话列表**（有什么）/ **底部两卡**（怎么调）。
+ *
+ * 2.4 删掉了「主要」「配置」两个分组标题、底部模式徽标、以及原来那个 SidebarItem 列表：
+ * 分组标题在两三项的时候纯属噪音；模式已经在顶栏分段和状态胶囊上写着，
+ * 抽屉里再来第三个"当前模式"只会让人怀疑哪个才是真的。
+ *
+ * 尺寸：所有行/卡片高度都来自 QyraTokens，宽度由外面传的 modifier 决定，
+ * 所以手机抽屉与平板侧栏不会各自长歪。
  */
 @Composable
 private fun Sidebar(
@@ -435,84 +827,182 @@ private fun Sidebar(
     onTab: (QyraTab) -> Unit,
     onConfig: () -> Unit,
     onSettings: () -> Unit,
+    onNewSession: () -> Unit,
+    onNotice: (String) -> Unit,
     modifier: Modifier = Modifier,
-    /** 手机抽屉用近乎不透明底（否则会与底下顶栏的字标透叠），平板常驻侧栏保留一点透感。 */
-    opaque: Boolean = false,
 ) {
-    Surface(
-        modifier = modifier,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = if (opaque) 0.99f else 0.94f),
+    var query by remember { mutableStateOf("") }
+
+    // 会话数据目前没有宿主来源（SessionsScreen 也只是占位）。这里先空着：
+    // 「输入 → 过滤 → 空态 → 列表」这一整套是真的在跑，等数据接上只需换掉这个 list，
+    // 不用再动 UI —— 这也是"宁可显示空态，也不做点了没反应的假输入框"的落地方式。
+    val sessions: List<QyraSession> = emptyList()
+    val shown = remember(query, sessions) {
+        if (query.isBlank()) sessions else sessions.filter { it.title.contains(query, ignoreCase = true) }
+    }
+
+    // 抽屉容器：surface 86% + 发丝线，**不用投影**（深色底上投影等于没画）。
+    // 不透明度不拉满：0.99 会读成"第二块黑"，把背后的页面渐变整个切断。
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(topEnd = QyraTokens.RadiusLg, bottomEnd = QyraTokens.RadiusLg))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)),
     ) {
+        // 统一的左内边距 16：会话列表要"通栏"（选中渐变铺满抽屉），所以内边距不放在
+        // 外层 Column 上，而是由每一段自己带 —— 否则列表行的图标会被推到距边 32。
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.systemBars)
-                .padding(horizontal = QyraTokens.GapSm, vertical = QyraTokens.GapLg),
+                .windowInsetsPadding(WindowInsets.systemBars),
         ) {
+            Spacer(Modifier.height(QyraTokens.GapMd))
             Row(
-                modifier = Modifier.padding(horizontal = QyraTokens.GapSm),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(QyraTokens.BrandRow)
+                    .padding(horizontal = QyraTokens.GapLg),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 QyraBrandMark(size = 30.dp)
                 Spacer(Modifier.width(QyraTokens.GapSm))
                 BrandWordmark()
             }
-            Spacer(Modifier.height(QyraTokens.GapXl))
+            Spacer(Modifier.height(QyraTokens.GapMd))
 
-            SidebarGroupLabel("主要")
-            QyraTab.entries.forEach { t ->
-                SidebarItem(
-                    icon = t.icon,
-                    label = t.label,
-                    selected = t == tab,
-                    mode = mode,
-                    onClick = { onTab(t) },
-                )
-            }
-
-            Spacer(Modifier.height(QyraTokens.GapLg))
-            SidebarGroupLabel("配置")
-            SidebarItem(
-                icon = Icons.Rounded.Settings,
-                label = "设置",
-                selected = false,
+            TabStrip(
+                tab = tab,
                 mode = mode,
-                onClick = onSettings,
+                onTab = onTab,
+                modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
             )
-            SidebarItem(
-                icon = Icons.Rounded.Description,
-                label = "关于与来源",
-                selected = false,
-                mode = mode,
-                onClick = onSettings,
+            Spacer(Modifier.height(QyraTokens.GapMd))
+
+            SessionSearchField(
+                query = query,
+                onQueryChange = { query = it },
+                modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
             )
-
-            Spacer(Modifier.weight(1f))
-
-            // 底部高频入口：贴着自己当前的模型名，一眼能看出"现在用的是哪个"。
-            // 放在 Spacer 之后、模式徽标之前 —— 拇指落在屏幕下方时不用抬手。
-            SidebarConfigShortcut(mode = mode, modelName = modelName, onClick = onConfig)
             Spacer(Modifier.height(QyraTokens.GapSm))
 
-            // 底部：当前模式的只读徽标。切换入口在「模型与参数」面板里，这里只做状态告知。
-            Row(
+            // 列表吃掉中间所有剩余高度：底部两卡永远贴底，抽屉高度怎么变都不会飘。
+            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                if (shown.isEmpty()) {
+                    item {
+                        Text(
+                            // 空态必须解释"为什么是空的"：只说"暂无会话"会被当成加载中，
+                            // 用户会一直等一个永远不来的东西。
+                            text = "暂无会话 · 接入引擎后显示",
+                            modifier = Modifier.padding(
+                                horizontal = QyraTokens.GapLg,
+                                vertical = QyraTokens.GapMd,
+                            ),
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    items(shown.size) { index ->
+                        SessionRow(
+                            session = shown[index],
+                            // 会话选中态要等会话真正能切才有意义，先恒 false。
+                            selected = false,
+                            mode = mode,
+                            onClick = { onNotice("会话功能未接入") },
+                        )
+                    }
+                }
+                item {
+                    Text(
+                        // 尾部这一行是真动作（清空演示对话），不是占位：
+                        // 空态时它是抽屉里唯一能点的地方，点了由 Dart 决定有没有东西可清。
+                        text = "＋ 新对话",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(QyraTokens.RadiusSm))
+                            .clickable(onClickLabel = "新建对话", onClick = onNewSession)
+                            .padding(horizontal = QyraTokens.GapLg, vertical = QyraTokens.GapMd),
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(QyraTokens.GapSm))
+            SidebarConfigShortcut(
+                mode = mode,
+                modelName = modelName,
+                onClick = onConfig,
+                modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
+            )
+            Spacer(Modifier.height(QyraTokens.GapSm))
+            SidebarActions(
+                onSettings = onSettings,
+                modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
+            )
+            Spacer(Modifier.height(QyraTokens.GapMd))
+        }
+        // 右侧 1dp 发丝线：和背后的页面渐变之间留一道界。比投影便宜，也比投影清楚 ——
+        // 常驻侧栏（平板）靠它分界，手机抽屉靠它压住遮罩边缘。
+        // 颜色走 hairlineColor()：白线在白底上等于没画，浅色会换成 onSurface@10%。
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(hairlineColor()),
+        )
+    }
+}
+
+/**
+ * 抽屉里的四个 Tab：一行胶囊，高 34、等分、间距 8。
+ *
+ * 为什么是胶囊而不是列表行：Tab 是"平级切换"，不是"层级跳转"。
+ * 排成一行，四个入口的权重一目了然，也不会被误当成抽屉里的会话条目。
+ */
+@Composable
+private fun TabStrip(
+    tab: QyraTab,
+    mode: QyraMode,
+    onTab: (QyraTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(QyraTokens.RadiusSm)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(QyraTokens.Ctrl),
+        horizontalArrangement = Arrangement.spacedBy(QyraTokens.GapSm),
+    ) {
+        QyraTab.entries.forEach { t ->
+            val selected = t == tab
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = QyraTokens.GapSm, vertical = QyraTokens.GapSm),
-                verticalAlignment = Alignment.CenterVertically,
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .then(
+                        if (selected) {
+                            // 选中：模式渐变的实底。和顶栏分段、选中会话同一套色，不引入新色。
+                            Modifier
+                                .clip(shape)
+                                .background(Brush.linearGradient(mode.colors))
+                        } else {
+                            Modifier.pillPanel(shape)
+                        },
+                    )
+                    .clickable(role = Role.Tab, onClick = { onTab(t) })
+                    .semantics { this.selected = selected },
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .background(Brush.linearGradient(mode.colors), CircleShape),
-                )
-                Spacer(Modifier.width(6.dp))
                 Text(
-                    text = "${mode.label} · ${mode.status}",
-                    fontFamily = MonoFont,
-                    fontSize = 10.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = t.label,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) Color.White else scheme.onSurfaceVariant,
                     maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -520,33 +1010,166 @@ private fun Sidebar(
 }
 
 /**
- * 侧栏底部的「模型与参数」快捷卡。
+ * 抽屉搜索框：高 38，左放大镜 + 输入 + 有值时右清空。
  *
- * 不是 [SidebarItem] 的一种：它要展示**当前值**（模型名），是"状态 + 入口"的合体，
- * 而 SidebarItem 是纯导航项。做成整宽卡片 + 右箭头，也和上面的分组列表区分开层级。
- * 无障碍上它是一颗按钮，读屏一次读完整句（"模型与参数，当前 xxx"），
+ * 列表为空也要能用：它真的在过滤（见 Sidebar 里的 shown），不是装饰。
+ * 用 BasicTextField 而不是 TextField：Material 的 TextField 自带 56dp 高度和一条
+ * 取不掉的下划线，塞进 38dp 的胶囊里要覆盖一堆内部实现，不如自己拼一行。
+ */
+@Composable
+private fun SessionSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(QyraTokens.SearchH)
+            .pillPanel(RoundedCornerShape(QyraTokens.RadiusSm))
+            .padding(horizontal = QyraTokens.GapMd),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(6.dp))
+        BasicTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.weight(1f),
+            textStyle = TextStyle(fontSize = 13.sp, color = scheme.onSurface),
+            singleLine = true,
+            // 光标色跟主色走：默认光标是系统蓝，和这套紫青渐变不是一伙的。
+            cursorBrush = SolidColor(QyraTokens.Seed),
+            decorationBox = { inner ->
+                if (query.isEmpty()) {
+                    Text(
+                        text = "搜索会话",
+                        fontSize = 13.sp,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                inner()
+            },
+        )
+        // 有值才出现清空键：空的时候留一个点了没反应的 X 是最常见的假控件。
+        if (query.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .clickable(onClickLabel = "清空搜索") { onQueryChange("") },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "清空搜索",
+                    modifier = Modifier.size(14.dp),
+                    tint = scheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** 会话行：48 高，左图标右两行字；选中时整行渐变 @0.85 + 白字。 */
+@Composable
+private fun SessionRow(
+    session: QyraSession,
+    selected: Boolean,
+    mode: QyraMode,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(QyraTokens.DrawerRow)
+            .then(
+                if (selected) {
+                    Modifier.background(Brush.linearGradient(mode.colors.map { it.copy(alpha = 0.85f) }))
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = QyraTokens.GapLg),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ChatBubbleOutline,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = if (selected) Color.White else scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(QyraTokens.GapMd))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = session.title,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (selected) Color.White else scheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = session.type,
+                fontSize = 10.5.sp,
+                color = if (selected) Color.White.copy(alpha = 0.8f) else scheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * 侧栏底部的「模型与参数」快捷卡（56 高）。
+ *
+ * 不是 [TabStrip] 的一种：它要展示**当前值**（模型名 / 为什么不用模型），
+ * 是"状态 + 入口"的合体，而 Tab 是纯导航。做成整宽卡片 + 右箭头，
+ * 和上面的列表在层级上分开。无障碍上它是一颗按钮，读屏一次读完整个句子，
  * 不能让读屏把两行字拆成两个可聚焦元素。
  */
 @Composable
-private fun SidebarConfigShortcut(mode: QyraMode, modelName: String, onClick: () -> Unit) {
+private fun SidebarConfigShortcut(
+    mode: QyraMode,
+    modelName: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val scheme = MaterialTheme.colorScheme
+    // 第二行是"现在真实在用什么"：DeepSeek 报已保存的模型名；
+    // AiQyll 不跑本机模型，写清楚，免得用户以为换个名字模型就换了。
+    val subtitle = when (mode) {
+        QyraMode.DeepSeek -> modelName
+        QyraMode.AiQyll -> "未接管 · 不使用本机模型"
+    }
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().height(56.dp),
         shape = RoundedCornerShape(QyraTokens.RadiusSm),
+        // 沿用现状：surfaceVariant@0.5 + outline 边。比上面的白 6% 胶囊更"实"一点，
+        // 因为它是这一屏唯一要引导用户去点的东西。
         color = scheme.surfaceVariant.copy(alpha = 0.5f),
         border = androidx.compose.foundation.BorderStroke(0.8.dp, scheme.outline),
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .clickable(
                     onClickLabel = "打开模型与参数",
                     role = Role.Button,
                     onClick = onClick,
                 )
                 .semantics(mergeDescendants = true) {
-                    contentDescription = "模型与参数，当前 $modelName"
+                    contentDescription = "模型与参数，当前 $subtitle"
                 }
+                // 竖向 10 只作缓冲：卡高 56 是定死的，两行字靠 Row 的居中对齐摆正。
                 .padding(horizontal = QyraTokens.GapMd, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -567,7 +1190,7 @@ private fun SidebarConfigShortcut(mode: QyraMode, modelName: String, onClick: ()
                     maxLines = 1,
                 )
                 Text(
-                    text = modelName,
+                    text = subtitle,
                     fontSize = 10.5.sp,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
@@ -584,56 +1207,57 @@ private fun SidebarConfigShortcut(mode: QyraMode, modelName: String, onClick: ()
     }
 }
 
+/**
+ * 抽屉最底部的功能卡（89 高 = 两行 44 + 1dp 分隔线）。
+ *
+ * 「关于与来源」和「设置」都进设置页：那页本来就有同义项，这里只是把入口送到
+ * 拇指能碰到的位置，不再单独开一个页面 —— 少一个页面就少一套要维护的排版。
+ */
 @Composable
-private fun SidebarGroupLabel(text: String) {
-    Text(
-        text = text,
-        modifier = Modifier.padding(
-            start = QyraTokens.GapSm,
-            top = QyraTokens.GapXs,
-            bottom = QyraTokens.GapXs,
-        ),
-        fontSize = 10.5.sp,
-        letterSpacing = 0.6.sp,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
+private fun SidebarActions(onSettings: () -> Unit, modifier: Modifier = Modifier) {
+    // 用 pillPanel 而不是 Surface(color/border)：它是同一套"白 .06 + 发丝线"材质，
+    // 交给 Surface 写死颜色就会在浅色主题下变成一块看不见的白板。
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(89.dp)
+            .pillPanel(RoundedCornerShape(QyraTokens.RadiusSm)),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            SidebarActionRow(Icons.Rounded.Settings, "设置", onSettings)
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = hairlineColor(),
+            )
+            SidebarActionRow(Icons.Rounded.Info, "关于与来源", onSettings)
+        }
+    }
 }
 
+/** 功能卡里的一行：44 高，左图标右文字。 */
 @Composable
-private fun SidebarItem(
-    icon: ImageVector,
-    label: String,
-    selected: Boolean,
-    mode: QyraMode,
-    onClick: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val bg = if (selected) {
-        Brush.linearGradient(mode.colors.map { it.copy(alpha = 0.85f) })
-    } else {
-        Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
-    }
+private fun SidebarActionRow(icon: ImageVector, label: String, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(QyraTokens.RadiusSm))
-            .background(bg)
+            .height(44.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = QyraTokens.GapMd, vertical = 11.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            modifier = Modifier.size(18.dp),
-            tint = if (selected) Color.White else scheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.width(QyraTokens.GapMd))
         Text(
             text = label,
             fontSize = 13.5.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) Color.White else scheme.onSurface,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -749,25 +1373,6 @@ private fun ModeBadge(mode: QyraMode) {
     }
 }
 
-/** 44dp 触控区 + 21dp 视觉图标的顶栏按钮。 */
-@Composable
-private fun TopIconButton(icon: ImageVector, label: String, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .size(44.dp)
-            .clip(CircleShape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            modifier = Modifier.size(21.dp),
-            tint = MaterialTheme.colorScheme.onSurface,
-        )
-    }
-}
-
 /** 字标：Qyra 实心 + AI 渐变。与 Flutter 侧 QyraWordmark 同构。 */
 @Composable
 private fun BrandWordmark() {
@@ -787,16 +1392,6 @@ private fun BrandWordmark() {
             color = QyraTokens.Cyan,
         )
     }
-}
-
-@Composable
-private fun VerticalDividerLine() {
-    Box(
-        modifier = Modifier
-            .width(0.8.dp)
-            .fillMaxHeight()
-            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-    )
 }
 
 /** 把 FlutterView 挂进 Compose（texture 模式 + GONE 保活，理由见 开发日志 D-10）。 */
@@ -829,3 +1424,19 @@ private fun pageBackground(dark: Boolean): Brush = if (dark) {
 } else {
     Brush.linearGradient(listOf(QyraTokens.LightBg, Color(0xFFEFF2FA)))
 }
+
+/**
+ * 宿主 ↔ Dart 的通道名（与 MainActivity 里那份必须一致）。
+ *
+ * 为什么在这里再写一次常量而不是从 MainActivity 引：主通道的登记逻辑本轮冻结
+ * （不许动 MainActivity 的通道代码），而 Compose 侧只需要"往外发"这一半能力。
+ * 同一个 messenger 上按名字建第二个 MethodChannel 不会顶掉既有的 handler
+ * （会冲突的只有"同名 setMethodCallHandler"），所以这里只 invok/a，不注册。
+ */
+private const val HOST_CHANNEL = "qyra/host"
+
+/** 宿主自己再开的一条：Dart 清完会话回 `cleared(count)`，只由壳层接。 */
+private const val SESSION_CHANNEL = "qyra/session"
+
+/** ⊕ 回执停留时长（毫秒）。2.0s 念不完 13 个中文字，2.4s 是读屏的下限。 */
+private const val RECEIPT_STAY_MS = 2400L

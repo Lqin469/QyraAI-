@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.QyraMode
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
+import com.qyra.ai.ui.theme.qyraStatusColor
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -136,9 +137,21 @@ fun QyraPageHeader(
     }
 }
 
-/** 状态标签：一个点 + 一句事实。"未接管"必须是黄点，不许装成绿点。 */
+/**
+ * 状态标签：一个点 + 一句事实。"未接管"必须是黄点，不许装成绿点。
+ *
+ * 颜色默认走 [qyraStatusColor]：浅色主题下 `Warn` 在白底只有 1.9:1（等于没画），
+ * 会自动换成深金 [QyraTokens.WarnOnLight]。调用方（工作台 / 终端 / 会话 / 参数面板）
+ * 仍然照旧传 `QyraTokens.Warn`，换档在这一层统一发生 —— 四个页面一行都不用改。
+ */
 @Composable
-fun QyraStatusPill(text: String, color: Color = QyraTokens.Warn, mono: Boolean = false) {
+fun QyraStatusPill(
+    text: String,
+    color: Color = qyraStatusColor(),
+    mono: Boolean = false,
+) {
+    // 传 Warn 时按主题换档；其它强调色（Cyan / Seed）在白底够看，原样用。
+    val dotColor = qyraStatusColor(color)
     Surface(
         shape = CircleShape,
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -148,7 +161,7 @@ fun QyraStatusPill(text: String, color: Color = QyraTokens.Warn, mono: Boolean =
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Canvas(Modifier.size(7.dp)) { drawCircle(color = color) }
+            Canvas(Modifier.size(7.dp)) { drawCircle(color = dotColor) }
             Spacer(Modifier.width(6.dp))
             Text(
                 text = text,

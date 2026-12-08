@@ -132,7 +132,7 @@ void main() {
     final sendIcon = tester.getRect(find.byIcon(Icons.arrow_upward_rounded));
     expect(menuTitle.bottom, lessThan(plusIcon.top), reason: '菜单底边应在输入行之上');
     expect(menuTitle.left, lessThan(200), reason: '菜单应与容器左边缘对齐，而不是居中');
-    // 「+」与发送键同为 42dp，且同一水平线：左右对称。
+    // 「+」与发送键同为 36dp，且同一水平线：左右对称。
     expect(plusIcon.center.dy, closeTo(sendIcon.center.dy, 0.5));
 
     // 菜单浮在输入容器上方，点上面的消息区（空状态）应当收起它。
@@ -141,19 +141,20 @@ void main() {
     expect(find.text('相册 / 图片'), findsNothing);
   });
 
-  testWidgets('「+」与发送键尺寸一致（42dp 圆形对称）', (tester) async {
+  // 2.5：两键从 42 收到 36 —— 容器单行总高 54 = 36 + 上下各 9。
+  testWidgets('「+」与发送键尺寸一致（36dp 圆形对称）', (tester) async {
     _phone(tester);
     await tester.pumpWidget(_app());
     await tester.pump(const Duration(milliseconds: 400));
 
     final plus = tester.getSize(
-      find.ancestor(of: find.byIcon(Icons.add_rounded), matching: find.byType(SizedBox)).first,
+      find.ancestor(of: find.byIcon(Icons.add_rounded), matching: find.byType(Container)).first,
     );
     final send = tester.getSize(
       find.ancestor(of: find.byIcon(Icons.arrow_upward_rounded), matching: find.byType(Container)).first,
     );
-    expect(plus, const Size(42, 42));
-    expect(send, const Size(42, 42));
+    expect(plus, const Size(36, 36));
+    expect(send, const Size(36, 36));
   });
 
   testWidgets('菜单项能各自触发对应的选择器', (tester) async {

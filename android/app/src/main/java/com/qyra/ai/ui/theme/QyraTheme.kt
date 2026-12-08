@@ -12,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +51,15 @@ object QyraTokens {
 
     /** 警告色：用于「未接管」「未接入」这类必须被看见的状态。 */
     val Warn = Color(0xFFF5A524)
+
+    /**
+     * 浅色主题专用的状态点色。
+     *
+     * [Warn] 在白底上只有 1.9:1，等于"看不见但看起来有"，比不画更糟；
+     * 这个深金在白底上是 3.8:1，达到 UI 组件 ≥3:1 的要求。
+     * **只在浅色主题下用**（深色底继续用 [Warn]，那里有 ~8:1）。
+     */
+    val WarnOnLight = Color(0xFFB26A00)
     val Danger = Color(0xFFF2555A)
     val Ok = Color(0xFF3DD68C)
 
@@ -73,6 +83,34 @@ object QyraTokens {
     /** 断点：只做手机 / 平板两档，不做桌面档。 */
     val TabletBreakpoint = 720.dp
 
+    // ---------------------------- 壳层结构尺寸 ----------------------------
+    // 2.4 把顶栏压成一行浮控件、侧栏改成三段抽屉，尺寸全部收在这里。
+    // 命名按"这一格是什么"而不是"多大"，改数值时不用回头改一堆语义。
+
+    /** 顶栏总高（不含状态栏内边距）。两行旧顶栏 ≈95dp，压到 52dp 等于把 43dp 还给对话区。 */
+    val BarHeight = 52.dp
+
+    /** 顶栏控件的**视觉**直径。热区比它大一圈，见 TopIconButton。 */
+    val Ctrl = 34.dp
+
+    /** 顶栏圆钮里的图标。18 在 34 的圆里视觉居中且不显空。 */
+    val CtrlIcon = 18.dp
+
+    /** 手机抽屉宽。280 装不下「48 行 + 两行字 + 右侧箭头」，300 才够。 */
+    val DrawerW = 300.dp
+
+    /** 抽屉会话行高。48 = 两行字（13.5 + 10.5）刚好居中。 */
+    val DrawerRow = 48.dp
+
+    /** 抽屉顶部品牌行高（mark 30 + 上下各 5）。 */
+    val BrandRow = 40.dp
+
+    /** 抽屉搜索框高。38 是"比 Tab 胶囊高一点、比列表行矮一点"的中间值。 */
+    val SearchH = 38.dp
+
+    /** 顶栏状态胶囊高。24 只放得下 12sp 一行字，就是这个用途。 */
+    val StatusCapsuleH = 24.dp
+
     /** 平板内容最大宽度。 */
     val MaxContentWidth = 860.dp
 
@@ -90,6 +128,28 @@ val LocalQyraDensity = compositionLocalOf { QyraDensity.Phone }
 
 /** 等宽字体族（代码、路径、日志统一用它，前后端同一观感）。 */
 val MonoFont = FontFamily.Monospace
+
+/**
+ * 当前是不是浅色表皮。
+ *
+ * 判定跟着 `ConfigPanelScreen` 里已有的写法走（`surface.luminance() < 0.5f`），
+ * 不再另造一套 `isSystemInDarkTheme()`：用户在设置里可以把主题强制成浅色，
+ * 那时系统仍是深色，按系统判断会给出"深色材质 + 浅色页面"的错误组合。
+ */
+@Composable
+fun qyraSurfaceIsLight(): Boolean =
+    MaterialTheme.colorScheme.surface.luminance() < 0.5f
+
+/**
+ * 状态点色：深色主题给 [QyraTokens.Warn]，浅色主题自动换成 [QyraTokens.WarnOnLight]。
+ *
+ * 为什么要有这个函数而不是让每处自己挑色：白底上的 1.9:1 不是"设计选择"，是缺陷。
+ * 传进来的只有 [QyraTokens.Warn] 会被换档，其它强调色（Cyan / Seed）在白底本来就够，
+ * 原样返回 —— 这样四个页面不用改一行就能一起被修好。
+ */
+@Composable
+fun qyraStatusColor(base: Color = QyraTokens.Warn): Color =
+    if (base == QyraTokens.Warn && qyraSurfaceIsLight()) QyraTokens.WarnOnLight else base
 
 private val DarkScheme = darkColorScheme(
     primary = QyraTokens.Seed,

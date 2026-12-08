@@ -1,12 +1,15 @@
-// QyraAI 2.2–2.4 的布局、导航与输入链路验证（无设备时的替代证据）。
+// QyraAI 2.2–2.5 的布局、导航与输入链路验证（无设备时的替代证据）。
 //
 // 硬约束：
-//   1. 模式切换已从主界面移除，输入容器里只剩「状态行 + 输入」；
-//   2. 状态行点击会请求宿主打开「模型与参数」面板（2.3 起 panel id = config）；
+//   1. 模式切换已从主界面移除，输入容器里只剩「+ / 输入框 / 发送」；
+//   2. 状态胶囊在容器**外**（右上），点击会请求宿主打开「模型与参数」面板
+//      （2.3 起 panel id = config）；
 //   3. 宿主改模式后必须反向通知 Flutter（配色/预设跟着变）；
 //   4. 手机与平板共用同一容器，只有一个输入框；
 //   5. 2.4：附件菜单三项（相册 / 拍照 / 文件）、发送键空态不可点、选文件后
-//      附件条出现卡片、宿主推参数后状态行显示模型名。
+//      附件条出现卡片；
+//   6. 2.5：容器单行 54、胶囊命中区 44、附件条在容器外上方、空态收到 400/480、
+//      模型名只进胶囊的读屏标签（界面上不再占一行）。
 // 真机渲染（玻璃模糊、字体度量、输入法、SAF 返回）仍需设备验证，本测试不替代它。
 
 import 'package:flutter/material.dart';
@@ -17,6 +20,8 @@ import 'package:dsh_app/qyra/input/qyra_document_picker.dart';
 import 'package:dsh_app/qyra/shell/qyra_chat_shell.dart';
 import 'package:dsh_app/qyra/theme/qyra_brand.dart';
 import 'package:dsh_app/qyra/widgets/qyra_attachment_strip.dart';
+import 'package:dsh_app/qyra/widgets/qyra_mark.dart';
+import 'package:dsh_app/ui/theme/glass.dart';
 
 /// 记录通道调用的假宿主：不依赖平台侧，纯 Dart 断言。
 class _FakeHost extends QyraHost {
@@ -25,10 +30,15 @@ class _FakeHost extends QyraHost {
   final List<String> panels = <String>[];
   final List<QyraMode> pushedModes = <QyraMode>[];
 
+  /// 每次 `notifySessionCleared` 报上来的条数。空列表 = 一条都没回传（宿主会
+  /// 因此不弹回执）。
+  final List<int> clearedCounts = <int>[];
+
   void Function(QyraMode)? _onMode;
   void Function(QyraModelConfig)? _onConfig;
   void Function(QyraDropState)? _onDragState;
   void Function(QyraDroppedFiles)? _onFilesDropped;
+  void Function()? _onClearSession;
 
   @override
   Future<void> openPanel(String panel) async => panels.add(panel);
@@ -45,17 +55,23 @@ class _FakeHost extends QyraHost {
   @override
   Future<QyraDocumentPick> pickFiles({required int maxCount}) async => QyraDocumentPick.empty;
 
+  /// 真通道 `qyra/session` 在测试里没有宿主，覆写成记录调用即可。
+  @override
+  Future<void> notifySessionCleared(int count) async => clearedCounts.add(count);
+
   @override
   void bindHostListener({
     void Function(QyraMode mode)? onMode,
     void Function(QyraModelConfig config)? onConfig,
     void Function(QyraDropState state)? onDragState,
     void Function(QyraDroppedFiles dropped)? onFilesDropped,
+    void Function()? onClearSession,
   }) {
     _onMode = onMode;
     _onConfig = onConfig;
     _onDragState = onDragState;
     _onFilesDropped = onFilesDropped;
+    _onClearSession = onClearSession;
   }
 
   /// 兼容旧调用点：只关心模式的注册仍然走这条。
@@ -86,6 +102,9 @@ class _FakeHost extends QyraHost {
   /// 模拟宿主推送拖拽落地。
   void pushDropped(List<QyraAttachment> files, {List<String> rejected = const []}) =>
       _onFilesDropped?.call(QyraDroppedFiles(files: files, rejected: rejected));
+
+  /// 模拟顶栏 ⊕ 发来的 `clearSession`。
+  void pushClearSession() => _onClearSession?.call();
 }
 
 /// 假文件选择器：不发通道、直接给一份固定结果。
@@ -147,7 +166,7 @@ GestureDetector _sendButton(WidgetTester tester) {
 }
 
 void main() {
-  testWidgets('手机档：容器里只有状态行 + 输入，没有模式段控', (tester) async {
+  testWidgets('手机档：胶囊在容器外，容器里只有输入，没有模式段控', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -155,9 +174,10 @@ void main() {
     await tester.pumpWidget(_app(_FakeHost()));
     await tester.pump(const Duration(milliseconds: 400));
 
-    // 状态行：模式名 + 真实状态 + 去设置的暗示
+    // 状态胶囊：模式名 + 真实状态 + 去设置的暗示（2.5 起移到容器外、右上）
     expect(find.text('DeepSeek · 未接入'), findsOneWidget);
-    expect(find.text('模式与设置'), findsOneWidget);
+    // 模型名不再占界面的一行，只进读屏标签（见「模型名进胶囊的读屏标签」）
+    expect(find.text('模式与设置'), findsNothing);
     // 模式切换已移出主界面：不应再有可点的段控标签
     expect(find.text('AiQyll'), findsNothing);
     // 输入框只有一个
@@ -165,11 +185,21 @@ void main() {
     // 空状态预设（DeepSeek 口径）
     expect(find.text('读一遍这个仓库'), findsOneWidget);
     expect(find.text('在容器里跑一次构建'), findsNothing);
+
+    // 几何：容器单行 54（上 9 + 控件 36 + 下 9）；胶囊命中区 44，
+    // 下沿正贴容器顶 —— 视觉上只隔 6（那 6 在命中区内），所以这里比的是命中区。
+    final dock = find.byKey(const ValueKey<String>('qyra-composer-dock'));
+    final pill = find.byKey(const ValueKey<String>('qyra-status-pill'));
+    expect(tester.getSize(dock).height, 54);
+    expect(tester.getSize(pill).height, 44);
+    expect(tester.getBottomLeft(pill).dy, tester.getTopLeft(dock).dy);
+    // 胶囊右缘比容器右缘内缩 4（外层 12 + 4 = 离屏幕 16）
+    expect(tester.getTopRight(dock).dx - tester.getBottomRight(pill).dx, 4);
   });
 
-  // 2.3：状态行点击从「设置」改成「模型与参数」（panel id = config）。
-  // 模式与采样参数都在那个面板里，状态行是它的第三个入口。
-  testWidgets('点状态行会请求宿主打开模型与参数面板', (tester) async {
+  // 2.3：状态点击从「设置」改成「模型与参数」（panel id = config）。
+  // 模式与采样参数都在那个面板里，状态胶囊是它的第三个入口。
+  testWidgets('点状态胶囊会请求宿主打开模型与参数面板', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -211,6 +241,8 @@ void main() {
     expect(find.byType(QyraChatShell), findsOneWidget);
     expect(find.byType(TextField), findsOneWidget);
     expect(find.text('DeepSeek · 未接入'), findsOneWidget);
+    // 平板档的容器同样是 54 单行（只是更宽），不存在第二套结构
+    expect(tester.getSize(find.byKey(const ValueKey<String>('qyra-composer-dock'))).height, 54);
   });
 
   testWidgets('发送消息：气泡出现，回执文案区分模式', (tester) async {
@@ -310,6 +342,11 @@ void main() {
 
     expect(picker.lastMaxCount, 9);
     expect(find.byType(QyraAttachmentStrip), findsOneWidget);
+    // 2.5：附件条搬到容器**外**、容器上方（卡片带横向滚动，塞进 28 圆角会被裁角）
+    expect(
+      tester.getBottomLeft(find.byType(QyraAttachmentStrip)).dy,
+      lessThanOrEqualTo(tester.getTopLeft(find.byKey(const ValueKey<String>('qyra-composer-dock'))).dy),
+    );
     expect(find.byType(Image), findsOneWidget);
     // 图片附件进来后发送键要立刻变可点（附件也是内容）。
     expect(_sendButton(tester).onTap, isNotNull);
@@ -324,8 +361,9 @@ void main() {
     expect(hit.width! * hit.height!, greaterThanOrEqualTo(550));
   });
 
-  // 2.4：宿主推参数后，状态行右侧从「模式与设置」换成真实模型名。
-  testWidgets('宿主推送参数后状态行显示模型名', (tester) async {
+  // 2.5：宿主推参数后，模型名**不进界面**（顶栏与抽屉的快捷卡承担展示），
+  // 只拼进状态胶囊的读屏标签 —— 读屏用户照样知道当前用的是哪个模型。
+  testWidgets('宿主推送参数后模型名进胶囊的读屏标签，界面上不占位', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -333,13 +371,73 @@ void main() {
 
     await tester.pumpWidget(_app(host));
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('模式与设置'), findsOneWidget);
+
+    final pillFinder = find.byKey(const ValueKey<String>('qyra-status-pill'));
+    Semantics pill() => tester.widget<Semantics>(pillFinder);
+
+    expect(pill().properties.button, isTrue);
+    expect(
+      pill().properties.label,
+      'DeepSeek · 未接入；模型与参数，双击打开',
+    );
 
     host.pushConfig('deepseek-chat');
     await tester.pump(const Duration(milliseconds: 200));
 
-    expect(find.text('deepseek-chat'), findsOneWidget);
-    expect(find.text('模式与设置'), findsNothing);
+    expect(pill().properties.label, 'DeepSeek · 未接入；当前模型 deepseek-chat，模型与参数，双击打开');
+    // 视觉上不占位置：界面上找不到这串字（它只活在语义树里）。
+    expect(find.text('deepseek-chat'), findsNothing);
+    expect(find.textContaining('deepseek-chat'), findsNothing);
+  });
+
+  // 2.5：空态居中并收窄，标题 26sp 渐变、副标题必须带状态。
+  testWidgets('空态：插画 88、标题存在、副标题带状态', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(_app(_FakeHost()));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(tester.widget<QyraOrbitArt>(find.byType(QyraOrbitArt)).size, 88);
+    expect(find.text('直接问，或让它读代码'), findsOneWidget);
+    // 副标题少了状态就等于把「未接入」这条坏消息藏起来
+    expect(find.text('内置引擎 · 无需容器 · 未接入'), findsOneWidget);
+  });
+
+  // 2.5：空态与预设卡的宽度跟着 400/480 的约束走，不再是无约束全宽。
+  //
+  // 注意 480 是**内容**的上限，两侧 16 的滚动内边距在它之外（滚动区自己持有），
+  // 所以平板上整组占 512、预设卡正好 480；手机上 390 − 32 = 358 够不到 400。
+  testWidgets('平板空态：整组收窄到 480，预设卡跟着约束走', (tester) async {
+    tester.view.physicalSize = const Size(1024, 768);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(_app(_FakeHost()));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final card = find
+        .ancestor(of: find.text('读一遍这个仓库'), matching: find.byType(GlassSurface))
+        .first;
+    expect(tester.getSize(card).width, 480);
+    // 预设卡高 54（上下各 11 + 32 的图标块）
+    expect(tester.getSize(card).height, 54);
+  });
+
+  // 2.5：手机档够不到 400 的上限，两侧 16 的滚动内边距才是实际约束。
+  testWidgets('手机空态：预设卡宽度 = 屏宽 − 两侧 16', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(_app(_FakeHost()));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final card = find
+        .ancestor(of: find.text('读一遍这个仓库'), matching: find.byType(GlassSurface))
+        .first;
+    expect(tester.getSize(card).width, 358);
   });
 
   // 2.4：草稿从 initialDraft 恢复，输入框第一帧就有字。
@@ -416,5 +514,105 @@ void main() {
     expect(find.byType(QyraAttachmentStrip), findsOneWidget);
     expect(find.textContaining('a.md'), findsWidgets);
     expect(find.textContaining('b.zip'), findsWidgets);
+  });
+
+  // 2.5：菜单锚点 = 附件条顶（空则容器顶）。有附件时菜单不许盖住附件卡 ——
+  // 附件卡本身可点（进预览）、右上有删除键，被玻璃盖住等于点不到。
+  testWidgets('有附件时菜单从附件条顶向上弹，不盖住附件卡', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final picker = _FakePicker(
+      const QyraDocumentPick(
+        accepted: <QyraAttachment>[
+          QyraAttachment(path: '/tmp/qyra_att/mock.png', name: 'mock.png', isImage: true),
+        ],
+        notices: <String>[],
+        cancelled: false,
+      ),
+    );
+    await tester.pumpWidget(_app(_FakeHost(), picker: picker));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // 先加一张卡
+    await tester.tap(find.byIcon(Icons.add_rounded));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('文件'));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(QyraAttachmentStrip), findsOneWidget);
+
+    // 再开一次菜单
+    await tester.tap(find.byIcon(Icons.add_rounded));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final menuItemBottom = tester.getRect(find.text('相册 / 图片')).bottom;
+    final stripTop = tester.getTopLeft(find.byType(QyraAttachmentStrip)).dy;
+    expect(menuItemBottom, lessThanOrEqualTo(stripTop));
+
+    await tester.tapAt(const Offset(200, 200));
+    await tester.pump(const Duration(milliseconds: 400));
+  });
+
+  // 2.5：顶栏 ⊕ 的契约 —— 清消息 + 清附件、不碰草稿、空会话不回执。
+  // 这条链断在中间时，用户点 ⊕ 只看到按压缩放、没有任何结果。
+  testWidgets('宿主 clearSession：清消息、不碰草稿、按条数回传', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    final host = _FakeHost();
+    final sink = _MemoryDraftSink();
+
+    await tester.pumpWidget(_app(host, sink: sink));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // ① 空会话点 ⊕：什么都不做，也不回传任何条数（否则宿主会弹「0 条未保存」）。
+    host.pushClearSession();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(host.clearedCounts, isEmpty);
+
+    // ② 发一条，等演示回执落地（480ms），此时共 2 条消息。
+    await tester.enterText(find.byType(TextField), '第一句');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('第一句'), findsOneWidget);
+
+    // ③ 再打一半不发的草稿：⊕ 是"开新对话"，不是"清输入框"。
+    await tester.enterText(find.byType(TextField), '没写完的一半');
+    await tester.pump(const Duration(milliseconds: 100));
+
+    host.pushClearSession();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('第一句'), findsNothing);
+    expect(find.textContaining('界面演示回执'), findsNothing);
+    // 清空后回到空态
+    expect(find.text('直接问，或让它读代码'), findsOneWidget);
+    expect(host.clearedCounts, <int>[2]);
+    // 草稿原样留着，并且照常落盘（没被清空、也没被额外 flush 打断）
+    expect(find.text('没写完的一半'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(sink.text, '没写完的一半');
+  });
+
+  // 2.5：空态滚动链路 —— 矮屏（平板横屏）必须真的能滚，且内容不贴顶。
+  testWidgets('平板横屏：空态可滚动、不贴顶', (tester) async {
+    // 1024×420 的可用高只有 420 - 安全区，装不下约 354dp 的整组 + 输入坞。
+    tester.view.physicalSize = const Size(1024, 420);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(_app(_FakeHost()));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final title = find.text('直接问，或让它读代码');
+    expect(title, findsOneWidget);
+    // 能滚：内容比视口高，滚到底能看到最后一张预设卡
+    final before = tester.getTopLeft(title).dy;
+    await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, -220));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.getTopLeft(title).dy, lessThan(before));
   });
 }
