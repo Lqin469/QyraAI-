@@ -7,7 +7,7 @@
 
 两种模式共用同一套版式与交互动效，只在「色相 / 文案 / 起步预设」三处区分，切换后状态、配色、预设同时联动。
 
-> 当前版本 **2.6.0**。**内置 DeepSeek 已经是真链路**（真接口、真流式、真错误码），配好 API Key 即可对话；**AiQyll 链路（容器 / 终端 / 远程主机）仍未接管**，应用内所有对外的状态位都如实写着「未接管」，没有伪装的运行态。
+> 当前版本 **2.7.0**。**内置 DeepSeek 是真链路**（真接口、真流式、真错误码），配好 API Key 即可对话；**会话落在本机**（切走、杀进程都能捞回来）；**「终端」页接的是真实本机 shell**（`/system/bin/sh`，App 自己的 uid，不需要 root）。**Alpine 容器与远程主机仍未接管**，应用内所有对外的状态位都如实写着「部分接管」，没有伪装的运行态。
 
 ## 界面
 
@@ -104,11 +104,23 @@ adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e tab terminal
 | 路径 | 内容 |
 |---|---|
 | `android/` | Kotlin/Compose 外壳（Gradle 根工程，包名 `com.qyra.ai`） |
+| `android/.../terminal/` | 真实本机 shell 引擎（进程管理 + 路径规则，纯逻辑层可 JVM 单测） |
 | `flutter/lib/qyra/` | **本项目的 UI**（品牌令牌、控制坞、双模式、覆盖页入口） |
 | `flutter/lib/`、`flutter/assets/` | 上游 dsh-Go 的 Dart 源码与素材（原样保留） |
 | `packages/` | `dsh_client` / `dsh_remote` / `dsh_tavern` / `dartssh2` |
 | `开发文档/` | 开发日志、功能日志、开发过程恢复、UI 设计规范 |
 | `docs/` | 方案与审查报告、实机截图 |
+
+## 终端
+
+「终端」页跑的是**真实命令**，不是演示输出：
+
+- 引擎：`ProcessBuilder("/system/bin/sh", "-c", <命令>)`，工作目录 `files/terminal/workspace`；
+- 权限：App 自己的 uid（`u0_aXXX`），**不需要 root**，能碰到的文件就是 App 私有目录；
+- 可用：`ls` / `cat` / `echo` / `grep` / `find` / `df` / `ps` / `mkdir` / `rm` / `cp` / `mv` / `date` / `id` …；
+- 不可用：`vi`、`top` 这类全屏程序（**没有 PTY**，没有窗口大小与颜色）；`apt` / `apk` 需要 root；交互式命令会挂在输入上，靠 20 秒超时兜住；
+- 支持：命令历史（上一条）、清屏、中断正在跑的命令、`cd`（内建，不会越出 App 私有目录）、退出码提示；
+- 切到别的页面再回来，历史与当前目录都还在。
 
 ## 状态
 
@@ -123,9 +135,11 @@ adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e tab terminal
 | 面板真模糊（API 31+ 快照 + RenderEffect） | 部分（抓不到快照时退化为磨砂） |
 | 平板拖入文件 | 部分（跨 App 拖放受 ROM 限制，未真机验证） |
 | 草稿持久化与冷启动恢复 | 已完成 |
-| 新建会话（清空演示对话 + 回执） | 已完成（**未真机验证**） |
-| 内置 DeepSeek 引擎 | 未接入 |
-| Alpine 容器 / 真实终端 / 远程 SSH | 未接管 |
+| 内置 DeepSeek 引擎（真实接口 + SSE 流式） | 已完成（**需要自备 API Key**） |
+| 会话持久化 + 抽屉 / 会话页真实列表（切换 / 删除） | 已完成（**未真机验证**） |
+| 新建会话（不再清空，旧会话留在列表里） | 已完成（**未真机验证**） |
+| 终端：真实本机 shell（执行 / 历史 / 中断 / 清屏） | 已完成（**未真机验证**） |
+| Alpine 容器 / 远程 SSH | 未接管 |
 | 平板真机、TalkBack、200% 字号、对比度取色 | 未验证 |
 
 详细台账见 `开发文档/功能日志.md` 与 `开发文档/开发过程恢复.md`。
