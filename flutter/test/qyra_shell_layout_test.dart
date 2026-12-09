@@ -21,7 +21,6 @@ import 'package:dsh_app/qyra/shell/qyra_chat_shell.dart';
 import 'package:dsh_app/qyra/theme/qyra_brand.dart';
 import 'package:dsh_app/qyra/widgets/qyra_attachment_strip.dart';
 import 'package:dsh_app/qyra/widgets/qyra_mark.dart';
-import 'package:dsh_app/ui/theme/glass.dart';
 
 /// 记录通道调用的假宿主：不依赖平台侧，纯 Dart 断言。
 class _FakeHost extends QyraHost {
@@ -34,11 +33,18 @@ class _FakeHost extends QyraHost {
   /// 因此不弹回执）。
   final List<int> clearedCounts = <int>[];
 
+  /// 每次 `notifySessions` 推上来的清单与活动 id（真实通道在测试里没有宿主）。
+  final List<List<Map<String, Object?>>> pushedSessions = <List<Map<String, Object?>>>[];
+  final List<String> pushedActiveIds = <String>[];
+
   void Function(QyraMode)? _onMode;
   void Function(QyraModelConfig)? _onConfig;
   void Function(QyraDropState)? _onDragState;
   void Function(QyraDroppedFiles)? _onFilesDropped;
   void Function()? _onClearSession;
+  void Function(String id)? _onOpenSession;
+  void Function()? _onNewSession;
+  void Function(String id)? _onDeleteSession;
 
   @override
   Future<void> openPanel(String panel) async => panels.add(panel);
@@ -60,18 +66,33 @@ class _FakeHost extends QyraHost {
   Future<void> notifySessionCleared(int count) async => clearedCounts.add(count);
 
   @override
+  Future<void> notifySessions({
+    required List<Map<String, Object?>> items,
+    required String activeId,
+  }) async {
+    pushedSessions.add(items);
+    pushedActiveIds.add(activeId);
+  }
+
+  @override
   void bindHostListener({
     void Function(QyraMode mode)? onMode,
     void Function(QyraModelConfig config)? onConfig,
     void Function(QyraDropState state)? onDragState,
     void Function(QyraDroppedFiles dropped)? onFilesDropped,
     void Function()? onClearSession,
+    void Function(String id)? onOpenSession,
+    void Function()? onNewSession,
+    void Function(String id)? onDeleteSession,
   }) {
     _onMode = onMode;
     _onConfig = onConfig;
     _onDragState = onDragState;
     _onFilesDropped = onFilesDropped;
     _onClearSession = onClearSession;
+    _onOpenSession = onOpenSession;
+    _onNewSession = onNewSession;
+    _onDeleteSession = onDeleteSession;
   }
 
   /// 兼容旧调用点：只关心模式的注册仍然走这条。
@@ -105,6 +126,15 @@ class _FakeHost extends QyraHost {
 
   /// 模拟顶栏 ⊕ 发来的 `clearSession`。
   void pushClearSession() => _onClearSession?.call();
+
+  /// 模拟抽屉点了某一条会话。
+  void pushOpenSession(String id) => _onOpenSession?.call(id);
+
+  /// 模拟抽屉的「新对话」。
+  void pushNewSession() => _onNewSession?.call();
+
+  /// 模拟抽屉长按删除。
+  void pushDeleteSession(String id) => _onDeleteSession?.call(id);
 }
 
 /// 假文件选择器：不发通道、直接给一份固定结果。

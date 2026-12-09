@@ -3,7 +3,9 @@ package com.qyra.ai.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,15 +20,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -34,10 +44,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.QyraMode
+import com.qyra.ai.ui.statusDot
+import com.qyra.ai.ui.sessionCardHairline
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
 import com.qyra.ai.ui.theme.qyraStatusColor
@@ -268,7 +281,7 @@ fun QyraModeOption(mode: QyraMode, selected: Boolean, onSelect: () -> Unit) {
                         text = mode.status,
                         fontFamily = MonoFont,
                         fontSize = 10.5.sp,
-                        color = QyraTokens.Warn,
+                        color = mode.statusDot(),
                     )
                 }
                 Text(
@@ -285,6 +298,176 @@ fun QyraModeOption(mode: QyraMode, selected: Boolean, onSelect: () -> Unit) {
                     tint = mode.colors.last(),
                 )
             }
+        }
+    }
+}
+
+/**
+ * 删除会话的确认弹窗。
+ *
+ * 为什么删除一定要二次确认：消息只存在本机、没有云端回收站，误触一次就是永久的。
+ * 抽屉里删除键和整行只隔 44dp，手指划一下就点得到 —— 这一层确认是唯一的兜底。
+ *
+ * 文案写**会话标题**而不写"该会话"：列表里可能有两条标题一样的会话，
+ * 弹窗里必须说清删的是哪一条，否则用户点了"删除"还在猜。标题加粗是唯一的强调，
+ * 不再加图标/红色标题 —— 红字标题会把整个弹窗染成"灾难现场"，而这里只是一次删除。
+ *
+ * 两个页面（抽屉 / 会话页）共用：删除是同一件事，两处弹窗长得不一样会让人
+ * 以为是两种不同后果。
+ */
+@Composable
+fun QyraDeleteSessionDialog(
+    title: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(QyraTokens.RadiusMd),
+        // 走 surface 实底：弹窗浮在渐变页面上，半透明底会让背后的列表标题透上来。
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = {
+            Text(
+                text = "删除这条会话？",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        },
+        text = {
+            Text(
+                text = buildAnnotatedString {
+                    append("「")
+                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(title) }
+                    append("」及其消息会从本机删除，不可撤销。")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        confirmButton = {
+            // 只有按钮文字是 error 色：删除入口要能被一眼认出来，但不需要整块红底。
+            TextButton(onClick = onConfirm) {
+                Text("删除", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+    )
+}
+
+/**
+ * 会话行：抽屉与会话页共用的**同一个**组件。
+ *
+ * 为什么必须是同一个：这两处是同一份 `sessions` 表的两扇窗，用户会在"抽屉里点一下、
+ * 跳到会话页看见它排第一"。行高、选中描边、删除键位置只要有一处不同，
+ * 切过去就像换了个列表。
+ *
+ * 材质遵循 2.5：**选中**才是实底 [QyraTokens.SurfaceCard] + 1dp 满色描边，**未选中**是
+ * 透明底 + 发丝线 —— 选中靠"描边 + 实底"两件事一起说，不靠加 alpha：
+ * `surface.copy(alpha=…)` 叠在渐变页面上，每张卡的底色都会跟着背后的渐变漂一格，
+ * 一排看下来像"每张颜色都不一样"；而紫 #7A5CFF 半透明描边压在深底上只有 2:1 出头，
+ * 抗锯齿一糊就跌破 3:1，所以描边给满色。
+ *
+ * 语义用 selectable(RadioButton) 而不是 clickable：这是一组"选中其中一条"，
+ * 不是换页（Role.Tab）也不是纯动作（Role.Button）；RadioButton 读屏会带"已选中"。
+ */
+@Composable
+fun QyraSessionRow(
+    title: String,
+    /** 副标题（时间 · N 条）。由调用方拼好：抽屉和列表页要的信息量可能不同。 */
+    subtitle: String,
+    selected: Boolean,
+    mode: QyraMode,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    /**
+     * 固定行高。抽屉是 48 的通栏列表（高度必须统一，否则滚动时行会跳）；
+     * 会话页给 null，按内距自然撑开 —— 那里是卡片，高度跟着字号走更稳。
+     */
+    height: Dp? = null,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(QyraTokens.RadiusSm)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            // 高度放在 selectable 之前：热区必须覆盖整行，不能只包住文字。
+            .then(if (height != null) Modifier.height(height) else Modifier)
+            .clip(shape)
+            .background(if (selected) scheme.surface else Color.Transparent, shape)
+            .border(
+                width = 1.dp,
+                color = if (selected) mode.colors.last() else sessionCardHairline(),
+                shape = shape,
+            )
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                // selectable 没有 onClickLabel 槽位：动作名由标题原文承担，
+                // 读屏念出来是"<标题>，<时间 · N 条>，单选按钮，已选中/未选中"。
+                onClick = onOpen,
+            )
+            .padding(
+                start = QyraTokens.GapMd,
+                // 固定行高（抽屉 48）时不能再加纵向内距：48 - 18 只剩 30，
+                // 两行字要被切、44dp 的删除热区还会被压成 30dp。
+                top = if (height == null) 9.dp else 0.dp,
+                end = QyraTokens.GapXs,
+                bottom = if (height == null) 9.dp else 0.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 模式色点：7dp 的渐变点，一眼看出这条会话属于哪条执行链路。
+        // 不用图标 —— 抽屉里 30 行全画同一个气泡图标，除了占地方什么也没说。
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .background(Brush.linearGradient(mode.colors), RoundedCornerShape(50)),
+        )
+        Spacer(Modifier.width(QyraTokens.GapSm))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 13.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = scheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                fontFamily = MonoFont,
+                fontSize = 10.5.sp,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        // 删除键：视觉 20dp、命中盒 44dp（>= 最小触控尺寸），而且必须自成一颗按钮 ——
+        // 嵌在 selectable 里的独立 clickable 会先吃掉点击，不会把事件冒泡给整行的 onOpen
+        // （整行没有被 pointerInput 包住，也不存在自造的手势冲突）。
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = "删除会话",
+                    onClick = onDelete,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                // 动作名带上标题：读屏在列表里连听 30 个"删除会话"时，只有标题能区分删的是哪条。
+                contentDescription = "删除会话：$title",
+                modifier = Modifier.size(20.dp),
+                tint = scheme.onSurfaceVariant,
+            )
         }
     }
 }

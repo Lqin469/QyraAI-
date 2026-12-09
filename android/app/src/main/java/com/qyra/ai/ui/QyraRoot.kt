@@ -1,5 +1,7 @@
 package com.qyra.ai.ui
 
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -42,6 +45,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -100,6 +105,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.components.QyraBrandMark
+import com.qyra.ai.ui.components.QyraDeleteSessionDialog
+import com.qyra.ai.ui.components.QyraSessionRow
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.modelLabel
 import com.qyra.ai.ui.screens.ConfigPanelOverlay
@@ -155,7 +162,7 @@ enum class QyraMode(
     /** 顶栏分段 / 状态胶囊用的短名。 */
     val short: String,
 ) {
-    DeepSeek("deepseek", "内置 DeepSeek", "未接入", "不落地容器，模型与推理都在应用内置引擎里", "DeepSeek"),
+    DeepSeek("deepseek", "内置 DeepSeek", "已接入", "不落地容器，模型与推理都在应用内置引擎里", "DeepSeek"),
     AiQyll("aiqyll", "AiQyll", "未接管", "交给 Alpine 容器、终端或远程主机执行", "AiQyll");
 
     val colors: List<Color>
@@ -168,6 +175,15 @@ enum class QyraMode(
         fun fromId(id: String?): QyraMode = entries.firstOrNull { it.id == id } ?: DeepSeek
     }
 }
+
+/**
+ * 状态胶囊点的颜色：**已接入的用 Ok 绿，未接管的用 Warn 黄**。
+ *
+ * 2.5 之前 DeepSeek 也挂着 Warn/Caution 色 —— 那时它确实"未接入"。现在内置引擎
+ * 已经是真链路（真接口、真 SSE），继续用警告色就是在用一个颜色骗人：
+ * 橙点应该只留给"真的还不能用"的那条链路（AiQyll 的容器 / 终端 / 远程）。
+ */
+fun QyraMode.statusDot(): Color = if (this == QyraMode.DeepSeek) QyraTokens.Ok else QyraTokens.Warn
 
 /**
  * 覆盖层面板（2.3）。
@@ -215,7 +231,8 @@ fun QyraRoot(
 ) {
     var drawerOpen by remember { mutableStateOf(false) }
 
-    // 「会话」这些入口还没有后端，点了必须给一句实话。
+    // 壳层的提示通道（Snackbar）。会话列表接上 Dart 之后，"点了没反应"的假入口基本没了，
+    // 但失败兜底（通道没接、Dart 抛异常）迟早要用一句实话交代，所以链路留着。
     // 用 Snackbar 而不是 Toast：Toast 在主线程之外排队、还会盖住底部输入区，
     // 而 Snackbar 就在壳层里，跟随窗口内边距，深浅色都跟着主题走。
     val snackbarHostState = remember { SnackbarHostState() }
@@ -224,25 +241,49 @@ fun QyraRoot(
         { message -> scope.launch { snackbarHostState.showSnackbar(message) } }
     }
 
-    // --------------------------- ⊕：清空演示对话 ---------------------------
+    // ---------------------------- 会话：数据在 Dart ----------------------------
+    //
+    // 消息与标题都只存在 Dart 侧（宿主不持有正文，也就没有第二份要同步的副本）。
+    // 分工是单向的：
+    // · Dart → 宿主：`sessions(items, activeId)` 推一整张**已排好序**的表，宿主整表替换；
+    // · 宿主 → Dart：newSession / openSession(id) / deleteSession(id)，参数是裸 String。
+    //
+    // 为什么用"整表替换"而不是增量事件：列表上限 30 条，一次推全量比维护
+    // 增/删/改三种事件的顺序问题便宜得多；也不会出现两边各记一份、对不上的情况。
+    var sessions by remember { mutableStateOf<List<QyraSessionItem>>(emptyList()) }
+    var activeSessionId by remember { mutableStateOf("") }
+
+    // --------------------------- ⊕：新建会话 ---------------------------
     //
     // 宿主没有消息状态（消息全在 Dart 里），所以拿不到"空/非空"和"N 条"。
-    // 于是切成两半：
-    // · 宿主 → Dart：点 ⊕ 就发 clearSession，空会话由 Dart 自己忽略（不做死按钮）；
-    // · Dart → 宿主：真清了东西之后回一个 cleared(count)，回执由壳层画
-    //   （画在壳层才能压住顶栏下沿那道 8dp，也才能吃到 Compose 的 liveRegion）。
+    // · 宿主 → Dart：newSession / openSession / deleteSession 都发在 "qyra/host" 上，
+    //   落到 Dart 已有的 handler，**arguments 给裸 String** —— Dart 侧按 String 收，
+    //   包成 map 在那边解不出来，还不会报错，只会静默失败。
+    // · Dart → 宿主：`sessions` 与 `cleared(count)` 走 "qyra/session"，只由壳层接。
     //
-    // 为什么新建两个 MethodChannel 而不是改 MainActivity：主通道 "qyra/host" 的方向是
-    // Dart→宿主，宿主收不到回调；而 MainActivity 的通道逻辑本轮冻结（不许动）。
-    // 同一个 messenger 上按名字建通道不会互相顶掉（同名才会），所以：
-    // · 出去的 clearSession 复用 "qyra/host" 这个名字 → 落到 Dart 已有的 handler 上；
-    // · 回来的 cleared 走新名字 "qyra/session" → 只由这里接，不碰既有 handler。
+    // 为什么新建两个 MethodChannel 而不是改 MainActivity：主通道 "qyra/host" 上
+    // 已有 Dart→宿主 的 handler，宿主收不到自己的回调；而 MainActivity 本轮的
+    // 通道逻辑冻结（不许动）。同一个 messenger 上按名字建通道不会互相顶掉
+    // （顶掉的只有"同名重复 setMethodCallHandler"），所以宿主这边只 invoke、不注册。
     val hostChannel = remember(engine) {
         MethodChannel(engine.dartExecutor.binaryMessenger, HOST_CHANNEL)
     }
+    // clearSession 保留：它和「新建会话」不是一回事（一个是清空当前消息，一个是开新会话）。
+    // 本轮 UI 上不再有它的入口（⊕ 与「＋ 新对话」都改发 newSession），但 cleared 回执
+    // 那条链路还在跑，语义留在这里，免得下次要"清空当前会话"时又去重建一遍通道。
+    @Suppress("unused")
     val clearSession: () -> Unit = remember(hostChannel) {
         // 没有结果回调：Dart 接没接、清没清，由 cleared 那条回来才算数。
         { hostChannel.invokeMethod("clearSession", null) }
+    }
+    val newSession: () -> Unit = remember(hostChannel) {
+        { hostChannel.invokeMethod("newSession", null) }
+    }
+    val openSession: (String) -> Unit = remember(hostChannel) {
+        { id -> hostChannel.invokeMethod("openSession", id) }
+    }
+    val deleteSession: (String) -> Unit = remember(hostChannel) {
+        { id -> hostChannel.invokeMethod("deleteSession", id) }
     }
 
     // 回执文字 + 可见性分开两个状态：
@@ -252,21 +293,41 @@ fun QyraRoot(
     var receiptVisible by remember { mutableStateOf(false) }
     DisposableEffect(engine) {
         val sessionChannel = MethodChannel(engine.dartExecutor.binaryMessenger, SESSION_CHANNEL)
+        // 通道回调跑在平台通道线程，不是主线程。Compose 的 Snapshot 状态在后台线程写入
+        // 不会可靠地触发重组（还会撞上 Snapshot 并发检查），所以先在线程里把参数解析成
+        // 不可变 List，再 post 到主线程**一次性**写两个状态 —— 中途重组也不会读到半张表。
+        val main = Handler(Looper.getMainLooper())
         sessionChannel.setMethodCallHandler { call, result ->
-            if (call.method == "cleared") {
-                // 用 Number 收再转 Int，而不是直接 argument<Int>()：
-                // StandardMessageCodec 对放得进 32 位的整数给 Integer、放不进给 Long，
-                // 直接要 Int 在极端情况下会 ClassCastException 把结果回调打崩。
-                val count = (call.argument<Any>("count") as? Number)?.toInt() ?: 0
-                // count = 0 说明 Dart 那边本来就是空的（它自己忽略了），此时不弹：
-                // 弹一条"0 条未保存"只会让人怀疑刚才点了个什么。
-                if (count > 0) receipt = "已开始新对话 · $count 条未保存"
-                result.success(null)
-            } else {
-                result.notImplemented()
+            when (call.method) {
+                "cleared" -> {
+                    // 用 Number 收再转 Int，而不是直接 argument<Int>()：
+                    // StandardMessageCodec 对放得进 32 位的整数给 Integer、放不进给 Long，
+                    // 直接要 Int 在极端情况下会 ClassCastException 把结果回调打崩。
+                    val count = (call.argument<Any>("count") as? Number)?.toInt() ?: 0
+                    // count = 0 说明 Dart 那边本来就是空的（它自己忽略了），此时不弹：
+                    // 弹一条"0 条未保存"只会让人怀疑刚才点了个什么。
+                    if (count > 0) {
+                        main.post { receipt = "已开始新对话 · $count 条未保存" }
+                    }
+                    result.success(null)
+                }
+                "sessions" -> {
+                    val items = parseSessions(call.argument<Any>("items"))
+                    val active = call.argument<String>("activeId") ?: ""
+                    main.post {
+                        sessions = items
+                        activeSessionId = active
+                    }
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
         }
-        onDispose { sessionChannel.setMethodCallHandler(null) }
+        onDispose {
+            // 丢掉还没执行的 post：通道都拆了，再写一次状态只会写进一个已废弃的 composition。
+            main.removeCallbacksAndMessages(null)
+            sessionChannel.setMethodCallHandler(null)
+        }
     }
     // 2.4s 而不是 2.0s：13 字按中文读屏 5–6 字/秒要 2.2s 才念完，toast 又不能重读，
     // 2.0s 必截断（WCAG 2.2.1）。进 160 / 出 240，可见总计 2.8s。
@@ -301,10 +362,19 @@ fun QyraRoot(
                     mode = mode,
                     // 侧栏底部的「模型与参数」快捷入口要显示当前模型名，直接透传已保存的配置。
                     modelName = modelLabel(config.model),
+                    sessions = sessions,
+                    activeId = activeSessionId,
                     onTab = onTabChange,
+                    onOpen = { id ->
+                        openSession(id)
+                        // 打开会话必须同时切回对话页：否则页面上的内容纹丝不动，
+                        // 只有 Dart 内部换了会话，看起来像"点了没反应"。
+                        onTabChange(QyraTab.Chat)
+                    },
+                    onDelete = deleteSession,
                     onConfig = { onPanelChange(QyraPanel.Config) },
                     onSettings = { onPanelChange(QyraPanel.Settings) },
-                    onNewSession = clearSession,
+                    onNewSession = newSession,
                     onNotice = notice,
                     modifier = Modifier
                         // 264 是平板常驻档的定稿值，故意和手机抽屉的 300 不同：
@@ -320,12 +390,20 @@ fun QyraRoot(
                     tablet = tablet,
                     onModeChange = onModeChange,
                     onMenu = { drawerOpen = true },
-                    onNewSession = clearSession,
+                    onNewSession = newSession,
                 )
                 TabContent(
                     engine = engine,
                     tab = tab,
                     mode = mode,
+                    sessions = sessions,
+                    activeId = activeSessionId,
+                    onOpenSession = { id ->
+                        openSession(id)
+                        onTabChange(QyraTab.Chat)
+                    },
+                    onNewSession = newSession,
+                    onDeleteSession = deleteSession,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -356,10 +434,19 @@ fun QyraRoot(
                     tab = tab,
                     mode = mode,
                     modelName = modelLabel(config.model),
+                    sessions = sessions,
+                    activeId = activeSessionId,
                     onTab = {
                         onTabChange(it)
                         drawerOpen = false
                     },
+                    onOpen = { id ->
+                        openSession(id)
+                        onTabChange(QyraTab.Chat)
+                        // 抽屉必须收起来：不然新会话已经切过去了，抽屉还盖在对话页上。
+                        drawerOpen = false
+                    },
+                    onDelete = deleteSession,
                     onConfig = {
                         drawerOpen = false
                         onPanelChange(QyraPanel.Config)
@@ -368,10 +455,10 @@ fun QyraRoot(
                         drawerOpen = false
                         onPanelChange(QyraPanel.Settings)
                     },
-                    // 抽屉里的「＋ 新对话」是真动作：先发 clearSession，再收起抽屉
-                    // （回执浮在顶栏下沿，抽屉不收起来就把回执盖住了）。
+                    // 抽屉里的「＋ 新对话」发 newSession（开新的一条），不再清空当前会话。
+                    // 顺手收起抽屉：Dart 推回来的新列表要在抽屉里看得见才不会点第二下。
                     onNewSession = {
-                        clearSession()
+                        newSession()
                         drawerOpen = false
                     },
                     onNotice = notice,
@@ -522,7 +609,7 @@ private fun qyraMutedColor(): Color = if (qyraSurfaceIsLight()) {
  *
  * 2.4 把原来的两行（48dp 身份行 + Tab 胶囊行 + 分隔线 ≈ 95dp）压成一行，
  * 省下的 43dp 全给内容区。顶栏只留"此刻最常动的两件事"：侧栏、模式切换，
- * 加一颗 ⊕（清空演示对话）。
+ * 加一颗 ⊕（新建会话）。
  *
  * 品牌 mark + 字标（26 + 8 + 17sp ≈ 98dp）被删掉 —— 它们是分段能挤进顶栏的唯一预算来源；
  * 品牌在抽屉顶部、设置页头部、启动图标都还有露出，顶栏不再重复一遍。
@@ -598,8 +685,8 @@ private fun TopNavBar(
                     // 三档里唯一实心 accent：新建会话是这一屏的主操作。
                     filled = mode.colors,
                     // Compose 没有 Flutter 的 hint 槽位，最接近的是 stateDescription：
-                    // 读屏念成"新建会话，演示数据，不保存历史，按钮"。
-                    hint = "演示数据，不保存历史",
+                    // 读屏念成"新建会话，开一条新的并切过去，按钮"。
+                    hint = "开一条新的并切过去",
                     scaleOnPress = true,
                 )
             }
@@ -841,8 +928,39 @@ private fun TopIconButton(
     }
 }
 
-/** 会话行数据。文字都是宿主给的，侧栏只负责排；[type] 是"单轮/多轮/工具"这类副标题。 */
-private data class QyraSession(val title: String, val type: String)
+/**
+ * 把 Dart 推来的 `items` 解成宿主列表。
+ *
+ * 逐条防御：字段缺失、类型不对、id 为空 —— 一律**只跳过这一条**，不抛、也不吞整张表。
+ * 一条脏数据不该让其余 29 条会话在抽屉里集体消失，那看起来像"引擎挂了"，
+ * 而真实原因只是某一条的 title 是 null。
+ */
+private fun parseSessions(raw: Any?): List<QyraSessionItem> {
+    val list = raw as? List<*> ?: return emptyList()
+    return list.mapNotNull { entry ->
+        val map = entry as? Map<*, *> ?: return@mapNotNull null
+        // id 是唯一的指代：后面 openSession / deleteSession 都靠它，缺了这条就没法用。
+        val id = map["id"] as? String
+        if (id.isNullOrEmpty()) return@mapNotNull null
+        QyraSessionItem(
+            id = id,
+            // 标题可能还没生成（Dart 侧是异步摘要），空标题在行里会变成一个空洞，
+            // 这里兜一个中性词 —— 不猜内容，也不让布局塌掉。
+            title = (map["title"] as? String)?.takeIf { it.isNotBlank() } ?: "未命名会话",
+            // 用 Number 再转：Dart 的 int 在 32 位内给 Integer、超出给 Long，
+            // 直接要 Long/Int 都可能 ClassCastException。
+            updatedAt = (map["updatedAt"] as? Number)?.toLong() ?: 0L,
+            count = (map["count"] as? Number)?.toInt() ?: 0,
+            // 未知 modeId 一律落到 DeepSeek（也是 QyraMode.fromId 的默认档）：
+            // 会话的配色不能因为一个新枚举值就整片空白。
+            mode = if (map["modeId"] as? String == QyraMode.AiQyll.id) {
+                QyraMode.AiQyll
+            } else {
+                QyraMode.DeepSeek
+            },
+        )
+    }
+}
 
 /**
  * 侧边栏 / 抽屉 —— **同一套组合函数，两档只差宽度**（手机 300dp 抽屉、平板 264dp 常驻）。
@@ -861,20 +979,31 @@ private fun Sidebar(
     tab: QyraTab,
     mode: QyraMode,
     modelName: String,
+    /** 抽屉与会话页看到的是**同一张**表（都来自 Dart 的 `sessions` 推送）。 */
+    sessions: List<QyraSessionItem>,
+    activeId: String,
     onTab: (QyraTab) -> Unit,
+    onOpen: (String) -> Unit,
+    onDelete: (String) -> Unit,
     onConfig: () -> Unit,
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
+    /**
+     * 壳层 Snackbar 的入口。本轮会话动作都有了真实去处，暂时没有需要提示的失败；
+     * 参数保留是因为"会话操作失败"这类兜底话术还要经过壳层（见 QyraRoot 的 notice），
+     * 现在删掉，下次加回来就要连着改两处调用。
+     */
     onNotice: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var query by remember { mutableStateOf("") }
+    // 待删的那一条：非空即弹确认框。放在 Sidebar 里而不是 QyraRoot：
+    // 弹窗只属于"用户刚在这里点的那一行"，关掉抽屉就该跟着没了。
+    var pendingDelete by remember { mutableStateOf<QyraSessionItem?>(null) }
 
-    // 会话数据目前没有宿主来源（SessionsScreen 也只是占位）。这里先空着：
-    // 「输入 → 过滤 → 空态 → 列表」这一整套是真的在跑，等数据接上只需换掉这个 list，
-    // 不用再动 UI —— 这也是"宁可显示空态，也不做点了没反应的假输入框"的落地方式。
-    val sessions: List<QyraSession> = emptyList()
     val shown = remember(query, sessions) {
+        // 空查询原样显示：Dart 已经按 updatedAt 倒序排好，宿主不再排一次 ——
+        // 两边各排一次，排序规则一改就打架。
         if (query.isBlank()) sessions else sessions.filter { it.title.contains(query, ignoreCase = true) }
     }
 
@@ -888,8 +1017,8 @@ private fun Sidebar(
             .clip(RoundedCornerShape(topEnd = QyraTokens.RadiusLg, bottomEnd = QyraTokens.RadiusLg))
             .background(MaterialTheme.colorScheme.surfaceVariant),
     ) {
-        // 统一的左内边距 16：会话列表要"通栏"（选中渐变铺满抽屉），所以内边距不放在
-        // 外层 Column 上，而是由每一段自己带 —— 否则列表行的图标会被推到距边 32。
+        // 内边距由每一段自己带，不放在外层 Column 上：会话列表要贴到距边 8 才像卡片，
+        // 而品牌行 / Tab / 搜索框要 16；写在外层就得给列表做负边距去抵。
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -925,42 +1054,57 @@ private fun Sidebar(
             Spacer(Modifier.height(QyraTokens.GapSm))
 
             // 列表吃掉中间所有剩余高度：底部两卡永远贴底，抽屉高度怎么变都不会飘。
-            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            // 会话行现在是"卡片"，所以左右各留 8：卡片贴着抽屉边、圆角被切掉一半，
+            // 看起来像"没画完"。通栏的只有以前那条渐变选中底，现在没有了。
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    // 一组"选中其中一条"：selectableGroup 让读屏先说"第几条 / 共几条"，
+                    // 否则 30 条独立按钮听起来像 30 个互不相干的动作。
+                    .semantics { selectableGroup() },
+                contentPadding = PaddingValues(horizontal = QyraTokens.GapSm),
+                verticalArrangement = Arrangement.spacedBy(QyraTokens.GapXs),
+            ) {
                 if (shown.isEmpty()) {
                     item {
                         Text(
                             // 空态必须解释"为什么是空的"：只说"暂无会话"会被当成加载中，
-                            // 用户会一直等一个永远不来的东西。
-                            text = "暂无会话 · 接入引擎后显示",
+                            // 用户会一直等一个永远不来的东西。这句话同时给了"怎么才会有"。
+                            text = "还没有会话 · 发一句话就会留下一条",
                             modifier = Modifier.padding(
-                                horizontal = QyraTokens.GapLg,
+                                horizontal = QyraTokens.GapSm,
                                 vertical = QyraTokens.GapMd,
                             ),
                             fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = qyraMutedColor(),
                         )
                     }
                 } else {
-                    items(shown.size) { index ->
-                        SessionRow(
-                            session = shown[index],
-                            // 会话选中态要等会话真正能切才有意义，先恒 false。
-                            selected = false,
-                            mode = mode,
-                            onClick = { onNotice("会话功能未接入") },
+                    items(shown, key = { it.id }) { session ->
+                        // 行组件与会话页是同一个（QyraSessionRow）：同一份数据的两扇窗，
+                        // 各画一套迟早会在行高、描边、删除键位置上走样。
+                        QyraSessionRow(
+                            title = session.title,
+                            subtitle = "${formatSessionWhen(session.updatedAt)} · ${session.count} 条",
+                            selected = session.id == activeId,
+                            mode = session.mode,
+                            onOpen = { onOpen(session.id) },
+                            onDelete = { pendingDelete = session },
+                            height = QyraTokens.DrawerRow,
                         )
                     }
                 }
                 item {
                     Text(
-                        // 尾部这一行是真动作（清空演示对话），不是占位：
-                        // 空态时它是抽屉里唯一能点的地方，点了由 Dart 决定有没有东西可清。
+                        // 尾部这一行是真动作（新建会话），不是占位：
+                        // 空态时它是抽屉里唯一能点的地方。
                         text = "＋ 新对话",
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(QyraTokens.RadiusSm))
                             .clickable(onClickLabel = "新建对话", onClick = onNewSession)
-                            .padding(horizontal = QyraTokens.GapLg, vertical = QyraTokens.GapMd),
+                            .padding(horizontal = QyraTokens.GapSm, vertical = QyraTokens.GapMd),
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -991,6 +1135,20 @@ private fun Sidebar(
                 .fillMaxHeight()
                 .background(hairlineColor()),
         )
+
+        // 删除确认框挂在抽屉容器上而不是列表行上：行会被 LazyColumn 回收，
+        // 状态跟着行走的话，滑出屏幕再滑回来弹窗就自己没了。
+        val toDelete = pendingDelete
+        if (toDelete != null) {
+            QyraDeleteSessionDialog(
+                title = toDelete.title,
+                onConfirm = {
+                    pendingDelete = null
+                    onDelete(toDelete.id)
+                },
+                onDismiss = { pendingDelete = null },
+            )
+        }
     }
 }
 
@@ -1122,56 +1280,6 @@ private fun SessionSearchField(
                     tint = scheme.onSurfaceVariant,
                 )
             }
-        }
-    }
-}
-
-/** 会话行：48 高，左图标右两行字；选中时整行渐变 @0.85 + 白字。 */
-@Composable
-private fun SessionRow(
-    session: QyraSession,
-    selected: Boolean,
-    mode: QyraMode,
-    onClick: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(QyraTokens.DrawerRow)
-            .then(
-                if (selected) {
-                    Modifier.background(Brush.linearGradient(mode.colors.map { it.copy(alpha = 0.85f) }))
-                } else {
-                    Modifier
-                },
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = QyraTokens.GapLg),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.ChatBubbleOutline,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-            tint = if (selected) Color.White else scheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.width(QyraTokens.GapMd))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = session.title,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (selected) Color.White else scheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = session.type,
-                fontSize = 10.5.sp,
-                color = if (selected) Color.White.copy(alpha = 0.8f) else scheme.onSurfaceVariant,
-                maxLines = 1,
-            )
         }
     }
 }
@@ -1328,6 +1436,11 @@ private fun TabContent(
     engine: FlutterEngine,
     tab: QyraTab,
     mode: QyraMode,
+    sessions: List<QyraSessionItem>,
+    activeId: String,
+    onOpenSession: (String) -> Unit,
+    onNewSession: () -> Unit,
+    onDeleteSession: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier) {
@@ -1350,7 +1463,14 @@ private fun TabContent(
                 when (t) {
                     QyraTab.Workspace -> WorkspaceScreen(mode = mode)
                     QyraTab.Terminal -> TerminalScreen(mode = mode)
-                    QyraTab.Sessions -> SessionsScreen(mode = mode)
+                    QyraTab.Sessions -> SessionsScreen(
+                        mode = mode,
+                        sessions = sessions,
+                        activeId = activeId,
+                        onOpen = onOpenSession,
+                        onNew = onNewSession,
+                        onDelete = onDeleteSession,
+                    )
                     QyraTab.Chat -> Unit
                 }
             }
@@ -1490,7 +1610,7 @@ private fun pageBackground(dark: Boolean): Brush = if (dark) {
  */
 private const val HOST_CHANNEL = "qyra/host"
 
-/** 宿主自己再开的一条：Dart 清完会话回 `cleared(count)`，只由壳层接。 */
+/** 宿主自己再开的一条：Dart 回 `sessions(items, activeId)` 与 `cleared(count)`，只由壳层接。 */
 private const val SESSION_CHANNEL = "qyra/session"
 
 /** ⊕ 回执停留时长（毫秒）。2.0s 念不完 13 个中文字，2.4s 是读屏的下限。 */

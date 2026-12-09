@@ -58,6 +58,7 @@ import '../theme/qyra_brand.dart';
 import '../widgets/qyra_attachment_strip.dart';
 import '../widgets/qyra_mark.dart';
 import '../widgets/qyra_picture_viewer.dart';
+import 'qyra_session_store.dart';
 
 /// 输入容器的最大宽度。
 ///
@@ -143,22 +144,22 @@ enum QyraMode {
 
 /// 与宿主（Kotlin/Compose）之间的最小通道。
 ///
-/// 只做五件事：请求打开某个覆盖页、把模式变更同步给宿主（宿主据此给页面头部换色）、
-/// 请宿主拉起系统文件选择器、拉一次模型参数、回报「真的清空了 N 条」。宿主 → Dart
-/// 的五条推送（模式、参数、拖拽状态、拖拽落地、清空会话）都收敛在 [bindHostListener]
-/// 里 —— **同一个 channel 只能挂一个 `setMethodCallHandler`**，分成几个 bind 方法
-/// 会互相顶掉，只剩最后一个生效。
+/// 只做六件事：请求打开某个覆盖页、把模式变更同步给宿主（宿主据此给页面头部换色）、
+/// 请宿主拉起系统文件选择器、拉一次模型参数、回报「真的清空了 N 条」、把会话清单
+/// 推给宿主。宿主 → Dart 的八条推送（模式、参数、拖拽状态、拖拽落地、清空会话、
+/// 打开会话、新建会话、删除会话）都收敛在 [bindHostListener] 里 —— **同一个 channel
+/// 只能挂一个 `setMethodCallHandler`**，分成几个 bind 方法会互相顶掉，只剩最后一个生效。
 /// 单测环境没有宿主，调用会抛 MissingPluginException，这里统一吞掉。
 ///
 /// 两个方向走两条 channel，别混：接收用的是老的 `qyra/host`（宿主已经在那里发），
-/// 回传用 `qyra/session`（宿主在那边等 `cleared`）。改错方向等于这条链断在中间，
-/// 用户点 ⊕ 只会看到一次按压缩放、没有任何结果。
+/// 回传用 `qyra/session`（宿主在那边等 `cleared` 与 `sessions`）。改错方向等于这条链
+/// 断在中间，用户点 ⊕ 只会看到一次按压缩放、没有任何结果。
 class QyraHost {
   const QyraHost();
 
   static const MethodChannel _channel = MethodChannel('qyra/host');
 
-  /// 回传通道（Dart → 宿主）。只有一条消息：`cleared`。
+  /// 回传通道（Dart → 宿主）。两条消息：`cleared`（清了 N 条）与 `sessions`（会话清单）。
   static const MethodChannel _sessionChannel = MethodChannel('qyra/session');
 
   Future<void> openPanel(String panel) async {
@@ -194,15 +195,38 @@ class QyraHost {
     }
   }
 
+  /// 把整份会话清单推给宿主（侧边抽屉据此画列表）。
+  ///
+  /// 每个 item 的键名与类型是两边约好的契约：`id` / `title` / `updatedAt`（ms）/
+  /// `count`（消息条数）/ `modeId`。宿主按名字取，多一个少一个都只是它少显示一行，
+  /// 但**顺序**按 updatedAt 倒序由这里保证 —— 让 Kotlin 再排一次就会出现两套时间源。
+  ///
+  /// 单测环境没有宿主，与 [notifySessionCleared] 同一套吞法。
+  Future<void> notifySessions({
+    required List<Map<String, Object?>> items,
+    required String activeId,
+  }) async {
+    try {
+      await _sessionChannel.invokeMethod<void>('sessions', {'items': items, 'activeId': activeId});
+    } on MissingPluginException {
+      // 单测 / 独立预览：没有宿主，忽略。
+    } on PlatformException {
+      // 宿主没实现该方法，同样是可忽略的降级。
+    }
+  }
+
   /// 宿主 → Dart 的全部推送。**合并成一个 handler**，见类注释。
   ///
-  /// 五个回调都可空：页面只关心其中几条时不必写空函数。
+  /// 回调都可空：页面只关心其中几条时不必写空函数。
   void bindHostListener({
     void Function(QyraMode mode)? onMode,
     void Function(QyraModelConfig config)? onConfig,
     void Function(QyraDropState state)? onDragState,
     void Function(QyraDroppedFiles dropped)? onFilesDropped,
     void Function()? onClearSession,
+    void Function(String id)? onOpenSession,
+    void Function()? onNewSession,
+    void Function(String id)? onDeleteSession,
   }) {
     _channel.setMethodCallHandler((call) async {
       switch (call.method) {
@@ -235,6 +259,17 @@ class QyraHost {
         // 顶栏 ⊕ → 「开新会话」。无参数：宿主并不知道有没有消息，判断在 Dart 侧。
         case 'clearSession':
           onClearSession?.call();
+        // 抽屉点某一条 → 切过去。arguments 是会话 id。
+        case 'openSession':
+          final id = call.arguments;
+          if (id is String && id.isNotEmpty) onOpenSession?.call(id);
+        // 抽屉的「新对话」→ 与 ⊕ 不同：这里要**真的**建一条新会话留档。
+        case 'newSession':
+          onNewSession?.call();
+        // 抽屉长按删除。arguments 是会话 id。
+        case 'deleteSession':
+          final id = call.arguments;
+          if (id is String && id.isNotEmpty) onDeleteSession?.call(id);
         default:
           break;
       }
@@ -631,6 +666,26 @@ class _QyraChatShellState extends State<QyraChatShell>
   Timer? _draftTimer;
   static const Duration _draftDebounce = Duration(milliseconds: 400);
 
+  /// 会话清单（含**当前**这一条的镜像）。
+  ///
+  /// 内存里这份是唯一的真身，磁盘与宿主抽屉都从它派生 —— 「当前会话」不是特例：
+  /// 每次落盘前先用 [_messages] 重建活动条目，就不会出现「列表里的标题是旧的、
+  /// 对话页里的气泡是新的」这种双份真相。
+  var _sessions = <QyraSessionEntry>[];
+
+  /// 当前活动会话 id。空串 = 还没恢复完（冷启动最初的几百毫秒）。
+  var _activeId = '';
+
+  /// 会话落盘防抖。与草稿同一档写法：流式输出时每来一段都落一次盘会把主线程写爆。
+  Timer? _sessionTimer;
+  static const Duration _sessionDebounce = Duration(milliseconds: 600);
+
+  /// 冷启动恢复是否已完成。未完成时任何落盘都要放弃 —— 否则空列表会把历史覆盖掉。
+  var _sessionsReady = false;
+
+  /// 会话 id 的自增计数，见 [_newSessionId]。
+  var _sessionSeq = 0;
+
   /// 「本版不支持预览」只提示一次：连续点五个文件弹五遍同一句话很烦。
   var _previewNoticeShown = false;
 
@@ -690,7 +745,13 @@ class _QyraChatShellState extends State<QyraChatShell>
       onDragState: _onDragState,
       onFilesDropped: _onFilesDropped,
       onClearSession: _clearSession,
+      onOpenSession: _openSession,
+      onNewSession: _newSession,
+      onDeleteSession: _deleteSession,
     );
+    // 先恢复历史会话，再谈别的：它只碰 `_messages` 与 `_mode`，不与上面几条推送
+    // 争同一份状态（极端时序下 `_messages` 已非空就整段放弃，见 _loadSessions）。
+    unawaited(_loadSessions());
     // 与宿主对齐初始模式（宿主可能由启动参数指定）。
     widget.host.fetchMode().then((mode) {
       if (!mounted || mode == null || mode == _mode) return;
@@ -718,8 +779,12 @@ class _QyraChatShellState extends State<QyraChatShell>
     _dropExitTimer?.cancel();
     _pickWatchdog?.cancel();
     _replyTimer?.cancel();
+    _sessionTimer?.cancel();
     // 先掐流再 dispose 控制器：流的回调里会 setState 并读 `_scroll`。
     _cancelReplyStream();
+    // 关覆盖页 / 进程回收前把这一轮对话补落盘。必须在 `_cancelReplyStream` 之后：
+    // 先落盘的话，还没停的流会继续往 `_messages` 里写，存下来的是一份半截正文。
+    _persistSessions(immediate: true);
     _engine.dispose();
     _pillFade.dispose();
     // 页面被销毁（宿主关掉覆盖页 / 进程回收）时把最后一段文字落盘。
@@ -1205,6 +1270,290 @@ class _QyraChatShellState extends State<QyraChatShell>
     _pillFade.forward();
     unawaited(_purgeTempFiles(dropped));
     unawaited(widget.host.notifySessionCleared(count));
+    // 清空也要落一次：不落的话磁盘里还留着这几十条，下次冷启动它们会原地复活 ——
+    // 现场表现就是「点了 ⊕，重启后又冒出来」。
+    _persistSessions();
+  }
+
+  // ── 会话：恢复 / 落盘 / 新建 / 切换 / 删除 ───────────────────────────────
+  //
+  // 一条约定贯穿整节：**`_sessions` 是清单的真身，`_messages` 是活动会话的展开**
+  // （气泡 id 只在内存里有意义，落盘时丢掉）。所以每次落盘都要先由 `_messages`
+  // 重建活动条目，永远不出现两份互相独立的数据。
+
+  /// 冷启动恢复。
+  ///
+  /// 只在 `initState` 里跑一次。失败/空清单都要落在一个「有会话」的稳态上 ——
+  /// 否则活动 id 是空串，之后的 `openSession` / 删除全会因为找不到目标而静默失效。
+  Future<void> _loadSessions() async {
+    final bundle = await QyraSessionStore.load();
+    if (!mounted) return;
+
+    if (bundle.items.isEmpty) {
+      // 首次启动 / 上次存的是空清单：造一个空会话，让抽屉与「当前会话」对齐。
+      final id = _newSessionId();
+      setState(() {
+        _sessions = [
+          QyraSessionEntry(
+            id: id,
+            title: QyraSessionStore.titleFor(const []),
+            updatedAt: DateTime.now().millisecondsSinceEpoch,
+            messages: const <QyraStoredMessage>[],
+            modeId: _mode.id,
+          ),
+        ];
+        _activeId = id;
+        _sessionsReady = true;
+      });
+      _pushSessions();
+      return;
+    }
+
+    // 极端时序：恢复还没回来用户就已经发过消息（宿主推送与磁盘读谁先到不定）。
+    // 那时候 `_messages` 是**新的**，拿历史覆盖它等于把用户刚打的字吞掉。
+    final adoptMessages = _messages.isEmpty;
+    setState(() {
+      _sessions = bundle.items;
+      _activeId = bundle.activeId;
+      _sessionsReady = true;
+      if (adoptMessages) {
+        final active = bundle.items.firstWhere((entry) => entry.id == bundle.activeId);
+        _messages
+          ..clear()
+          ..addAll(active.messages.map(_messageFromStored));
+      }
+    });
+    if (adoptMessages) _scrollToEnd();
+    _pushSessions();
+  }
+
+  /// 把 `_messages` 重建进 `_sessions`，落盘并推给宿主。
+  ///
+  /// 默认 600ms 防抖（流式输出每段都落盘会把主线程写满）；[immediate] 用于
+  /// 「切走 / 销毁 / 删除」这些一旦错过就会丢消息的时刻。
+  void _persistSessions({bool immediate = false}) {
+    if (!_sessionsReady) return;
+    _sessionTimer?.cancel();
+    _sessionTimer = null;
+    if (immediate) {
+      unawaited(_commitSessions());
+      return;
+    }
+    _sessionTimer = Timer(_sessionDebounce, () {
+      _sessionTimer = null;
+      unawaited(_commitSessions());
+    });
+  }
+
+  Future<void> _commitSessions() async {
+    if (!_sessionsReady) return;
+    final stored = _storedMessages();
+    final entry = QyraSessionEntry(
+      id: _activeId,
+      title: QyraSessionStore.titleFor(stored),
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+      messages: stored,
+      modeId: _mode.id,
+    );
+    // 用「替换同 id + 重排」而不是 push：活动条目每落一次盘都是一次更新，
+    // 重复 append 会让同一个会话在抽屉里出现好几行。
+    final merged = [entry, ..._sessions.where((item) => item.id != entry.id)]
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    _sessions = merged;
+    if (_sessions.length > QyraSessionStore.maxSessions) {
+      _sessions = _sessions.sublist(0, QyraSessionStore.maxSessions);
+    }
+
+    // 空会话不写盘：每次点「新对话」都会留一条 `新对话`，攒几天抽屉里全是垃圾。
+    // 但内存与推送里都保留它 —— 用户点了新对话，列表必须立刻有反应。
+    final writable = [for (final item in _sessions) if (item.messages.isNotEmpty) item];
+    await QyraSessionStore.save(QyraSessionBundle(items: writable, activeId: _activeId));
+    _pushSessions();
+  }
+
+  /// 推清单给宿主。**推之前不做任何状态依赖的假设**：它读的是当下的 `_sessions`，
+  /// 这样即便有几次推送乱序到达，最后一条也一定是当前状态。
+  void _pushSessions() {
+    if (!_sessionsReady) return;
+    unawaited(
+      widget.host.notifySessions(
+        items: [
+          for (final entry in _sessions)
+            <String, Object?>{
+              'id': entry.id,
+              'title': entry.title,
+              'updatedAt': entry.updatedAt,
+              'count': entry.messages.length,
+              'modeId': entry.modeId ?? QyraMode.deepSeek.id,
+            },
+        ],
+        activeId: _activeId,
+      ),
+    );
+  }
+
+  /// 宿主抽屉的「新对话」：留档旧的，另起一条空的。
+  ///
+  /// 与 [_clearSession] 的区别是**语义**：⊕ 是「把当前这条清掉」（会话还在，
+  /// 只是空了），这里是「再多一条」，所以旧的那份必须先落盘保住。
+  void _newSession() {
+    if (!mounted) return;
+    final previousCount = _messages.length;
+    final dropped = List<QyraAttachment>.of(_attachments);
+    _replyTimer?.cancel();
+    _replyTimer = null;
+    _cancelReplyStream();
+    // 先保住旧的：下面 setState 一清，内存里就再也拼不回它的正文了。
+    _persistSessions(immediate: true);
+
+    final id = _newSessionId();
+    setState(() {
+      _messages.clear();
+      _attachments.clear();
+      _pending = false;
+      _menuOpen = false;
+      _menuMounted = false;
+      _activeId = id;
+      _sessions = [
+        QyraSessionEntry(
+          id: id,
+          title: QyraSessionStore.titleFor(const []),
+          updatedAt: DateTime.now().millisecondsSinceEpoch,
+          messages: const <QyraStoredMessage>[],
+          modeId: _mode.id,
+        ),
+        ..._sessions,
+      ];
+      _refreshHasContent();
+    });
+    _pillFade.forward();
+    unawaited(_purgeTempFiles(dropped));
+    // 空会话不写盘，但必须推：用户点了「新对话」，抽屉里得当场多一行。
+    _pushSessions();
+    // 复用「确实清了 N 条」的回执：宿主据此弹「已开始新对话 · N 条未保存」。
+    unawaited(widget.host.notifySessionCleared(previousCount));
+  }
+
+  /// 抽屉点某一条 → 切过去。
+  ///
+  /// 同 id 直接返回：重新还原一遍会让 `_nextId` 空涨、也会把用户正在读的滚动位置
+  /// 重置到末尾，全是副作用没有收益。
+  void _openSession(String id) {
+    if (!mounted || id.isEmpty || id == _activeId) return;
+    // 不用 `firstOrNull`：它来自 package:collection 的扩展，本文件没有这层依赖。
+    QyraSessionEntry? found;
+    for (final entry in _sessions) {
+      if (entry.id == id) {
+        found = entry;
+        break;
+      }
+    }
+    if (found == null) return;
+    // 提升成 final 局部：非 final 局部变量在闭包里不会被提升，直接写
+    // `target.messages` 会被分析器判成「可能为 null」。
+    final target = found;
+
+    _replyTimer?.cancel();
+    _replyTimer = null;
+    _cancelReplyStream();
+    // 切走前的正文先落盘，否则在抽屉里点回来看不到刚才那几句。
+    _persistSessions(immediate: true);
+
+    setState(() {
+      _activeId = id;
+      _messages
+        ..clear()
+        ..addAll(target.messages.map(_messageFromStored));
+      _pending = false;
+    });
+    // 只推不落盘：打开一条旧会话不该改它的 updatedAt，否则列表会被「看一眼」
+    // 就打乱成最近打开顺序。
+    _pushSessions();
+    _scrollToEnd();
+  }
+
+  /// 抽屉长按删除。
+  ///
+  /// 删的是活动会话时先把流掐掉：否则正在吐字的回调会往刚清空的 `_messages` 里写，
+  /// 用户删掉的那条又「活」了。
+  void _deleteSession(String id) {
+    if (!mounted || id.isEmpty) return;
+    final wasActive = id == _activeId;
+    if (wasActive) {
+      _replyTimer?.cancel();
+      _replyTimer = null;
+      _cancelReplyStream();
+      _sessionTimer?.cancel();
+      _sessionTimer = null;
+    }
+
+    setState(() {
+      _sessions = [
+        for (final entry in _sessions)
+          if (entry.id != id) entry,
+      ];
+      if (!wasActive) return;
+
+      // 活动会话被删：落到剩下最新的一条；一条都不剩就新建一条空的。
+      if (_sessions.isEmpty) {
+        final nextId = _newSessionId();
+        _sessions = [
+          QyraSessionEntry(
+            id: nextId,
+            title: QyraSessionStore.titleFor(const []),
+            updatedAt: DateTime.now().millisecondsSinceEpoch,
+            messages: const <QyraStoredMessage>[],
+            modeId: _mode.id,
+          ),
+        ];
+        _activeId = nextId;
+      } else {
+        _activeId = _sessions.first.id;
+      }
+      _messages.clear();
+      _pending = false;
+      if (_sessions.first.messages.isNotEmpty) {
+        _messages.addAll(_sessions.first.messages.map(_messageFromStored));
+      }
+    });
+
+    // 删除一定要立刻落盘：拖到防抖窗口之外被杀进程，删掉的会话下次会复活。
+    _persistSessions(immediate: true);
+  }
+
+  /// 会话 id：时间戳（36 进制）+ 自增序号。
+  ///
+  /// 只用时间戳不够 —— 连点两次「新对话」可能落在同一微秒里，两条会话同 id 时
+  /// 后一条会把前一条覆盖掉（抽屉里看起来是「点了没反应」）。
+  String _newSessionId() {
+    final stamp = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+    return '$stamp-${_sessionSeq++}';
+  }
+
+  List<QyraStoredMessage> _storedMessages() => [
+        for (final message in _messages)
+          QyraStoredMessage(
+            fromUser: message.fromUser,
+            text: message.text,
+            modeId: message.mode?.id,
+          ),
+      ];
+
+  /// 落盘的是消息本体，气泡 id 重建时重新发号（见 [_messageFromStored]）。
+  QyraMessage _messageFromStored(QyraStoredMessage stored) => QyraMessage(
+        id: _nextId++,
+        fromUser: stored.fromUser,
+        text: stored.text,
+        // 解析不出来就 null：老数据里可能存着已删掉的模式，别猜。
+        mode: _modeFromId(stored.modeId),
+      );
+
+  static QyraMode? _modeFromId(String? id) {
+    if (id == null) return null;
+    for (final mode in QyraMode.values) {
+      if (mode.id == id) return mode;
+    }
+    return null;
   }
 
   void _send([String? preset]) {
@@ -1252,6 +1601,9 @@ class _QyraChatShellState extends State<QyraChatShell>
     _pillFade.forward();
     unawaited(_purgeTempFiles(sent));
     _scrollToEnd();
+    // 用户这句话一进列表就要落一次：紧接着的流可能几十秒才结束，中途切走
+    // （宿主关覆盖页 / 进程被杀）时，没有这一行就等于整句提问丢了。
+    _persistSessions();
 
     if (mode == QyraMode.deepSeek) {
       _startStream(history, label, count);
@@ -1274,6 +1626,8 @@ class _QyraChatShellState extends State<QyraChatShell>
         _pending = false;
       });
       _scrollToEnd();
+      // 演示回执也要进历史：否则切回来只剩用户那句，看着像回复被吃了。
+      _persistSessions();
     });
   }
 
@@ -1323,6 +1677,9 @@ class _QyraChatShellState extends State<QyraChatShell>
         });
         _replyStream = null;
         _scrollToEnd();
+        // 错误文案本身也是这一轮的结论（"⚠ 请求失败"），落盘后翻回来才知道
+        // 当时是失败而不是没回答。
+        _persistSessions();
       },
       onDone: () {
         if (!mounted) return;
@@ -1341,6 +1698,8 @@ class _QyraChatShellState extends State<QyraChatShell>
         });
         _replyStream = null;
         _scrollToEnd();
+        // 真回复到齐才落盘：中途每段都写会把主线程写满，收尾这一次就够。
+        _persistSessions();
       },
       cancelOnError: true,
     );

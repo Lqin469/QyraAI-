@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.QyraMode
+import com.qyra.ai.ui.statusDot
 import com.qyra.ai.ui.components.QyraCard
 import com.qyra.ai.ui.components.QyraKeyValue
 import com.qyra.ai.ui.components.QyraStatusPill
@@ -58,7 +59,7 @@ fun WorkspaceScreen(mode: QyraMode) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            QyraStatusPill(mode.status, QyraTokens.Warn)
+            QyraStatusPill(mode.status, mode.statusDot())
         }
 
         LazyColumn(
@@ -75,12 +76,12 @@ fun WorkspaceScreen(mode: QyraMode) {
                     icon = Icons.Rounded.Memory,
                     title = "内置引擎",
                     detail = "无需容器，随应用启动 · DeepSeek 模式",
-                    state = "未接入",
+                    state = "已接入",
                     current = mode == QyraMode.DeepSeek,
                     rows = listOf(
-                        "模型" to "未配置",
-                        "协议" to "qyra-contract/1",
-                        "监听" to "127.0.0.1:—",
+                        "模型" to "DeepSeek-V3 / R1",
+                        "协议" to "OpenAI 兼容 · SSE",
+                        "端点" to "api.deepseek.com",
                     ),
                 )
             }
@@ -158,7 +159,9 @@ private fun BackendCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            QyraStatusPill(state, QyraTokens.Warn)
+            // 状态自己决定点色：「已接入」用 Ok 绿，其余（未接管 / 未配置）才配 Warn。
+                        // 写死 Warn 会让已经能用的那条链路挂着一个"警告"点。
+                        QyraStatusPill(state, if (state == "已接入") QyraTokens.Ok else QyraTokens.Warn)
         }
         Spacer(Modifier.height(QyraTokens.GapMd))
         Surface(
