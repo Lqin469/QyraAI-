@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -57,6 +58,9 @@ import com.qyra.ai.ui.components.QyraBrandMark
 import com.qyra.ai.ui.components.QyraCard
 import com.qyra.ai.ui.components.QyraKeyValue
 import com.qyra.ai.ui.components.QyraStatusPill
+import com.qyra.ai.ui.config.QyraBalanceApi
+import com.qyra.ai.ui.config.QyraBalanceHub
+import com.qyra.ai.ui.config.QyraBalanceState
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.QyraModelCatalog
 import com.qyra.ai.ui.config.QyraModelOption
@@ -67,6 +71,7 @@ import com.qyra.ai.ui.config.QyraSkill
 import com.qyra.ai.ui.config.modelLabel
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
+import com.qyra.ai.ui.theme.qyraStatusColor
 import kotlinx.coroutines.delay
 
 /**
@@ -140,7 +145,10 @@ fun SettingsScreen(
                 onModelsSave = onModelsSave,
             )
 
-            // ③ 技能：装完密钥之后最常回来改的地方（提示词越用越顺手）。
+            // ③ 账户余额（2.9）：紧跟在密钥下面 —— 填完密钥最先想知道的就是"还剩多少钱"。
+            BalanceSection(mode = mode, config = config)
+
+            // ④ 技能：装完密钥之后最常回来改的地方（提示词越用越顺手）。
             SkillSection(
                 mode = mode,
                 skills = skills,
@@ -267,6 +275,9 @@ private fun ConnectionSection(
         }
         delay(500)
         onConfigSave(next)
+        // 换了密钥 / 端点，上一次查到的余额就属于旧账户了：不清掉的话，
+        // 新密钥下面会挂着一个 ¥110 —— 这是这类界面最典型的骗人方式。
+        QyraBalanceHub.reset()
     }
 
     QyraCard {
@@ -395,6 +406,132 @@ private fun ConnectionSection(
             style = MaterialTheme.typography.bodySmall,
             color = QyraTokens.Warn,
         )
+    }
+}
+
+/**
+ * 【账户余额】（2.9）：总余额 + 充值 / 赠送构成 + 查询时间，一行说明三个口径。
+ *
+ * 这里放的是**服务商侧的真实余额**（`GET {base}/user/balance`），不是本机消耗。
+ * 两者必须分开写清楚，否则用户看到"余额 110、这轮对话花了 3 块"会以为账不对。
+ *
+ * 为什么大数字用 `fontFeatureSettings = "tnum"`：余额会随充值从 `¥9.90` 变 `¥110.00`，
+ * 等宽数字让整行宽度不跳，刷新时不会左右抖。
+ *
+ * 失败状态**只显示一句原因**，不放"重试"按钮：右上那颗「刷新」就在同一行里，
+ * 再给一个重复入口只会让人犹豫点哪个。
+ */
+@Composable
+private fun BalanceSection(mode: QyraMode, config: QyraConfig) {
+    val scheme = MaterialTheme.colorScheme
+    val state = QyraBalanceHub.state
+    val loading = state is QyraBalanceState.Loading
+
+    QyraCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "账户余额",
+                style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurface,
+            )
+            Spacer(Modifier.weight(1f))
+            BalanceRefreshButton(
+                accent = mode.colors,
+                loading = loading,
+                first = state is QyraBalanceState.Idle,
+                onClick = { QyraBalanceHub.refresh(config) },
+            )
+        }
+        Spacer(Modifier.height(QyraTokens.GapSm))
+
+        // 大数字：只有查成功才显示金额。其余状态给破折号 ——
+        // 用 ¥0.00 占位是骗人的（看起来像"钱没了"），用 0 更糟。
+        val total = when (state) {
+            is QyraBalanceState.Ok -> QyraBalanceApi.money(
+                state.amount.total,
+                state.amount.currency,
+            )
+            QyraBalanceState.Loading -> "…"
+            else -> "—"
+        }
+        Text(
+            text = total,
+            fontSize = 28.sp,
+            lineHeight = 34.sp,
+            fontWeight = FontWeight.SemiBold,
+            // 等宽数字：金额位数变化时整行不抖。
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            color = if (state is QyraBalanceState.Ok) scheme.onSurface else scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = QyraBalanceApi.detail(state),
+            style = MaterialTheme.typography.bodySmall,
+            // 浅色主题下 Warn 只有 1.9:1，qyraStatusColor 会换成深金一档。
+            color = if (state is QyraBalanceState.Fail) {
+                qyraStatusColor(QyraTokens.Warn)
+            } else {
+                scheme.onSurfaceVariant
+            },
+        )
+
+        Spacer(Modifier.height(QyraTokens.GapMd))
+        HorizontalDivider(
+            thickness = 0.8.dp,
+            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+        )
+        Spacer(Modifier.height(QyraTokens.GapSm))
+        Text(
+            text = "查的是账户余额：服务商那边还剩多少。它不代表本机这一轮消耗了多少，"
+                + "两个数字对不上是正常的。",
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "峰谷时段只影响计费（00:30–08:30 谷时半价，以官网为准），不改变这里的余额。"
+                + "第三方兼容端点通常没有 /user/balance，查不到不代表密钥有问题。",
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** 余额卡右上角那颗小按钮：未查过叫「查询」，查过叫「刷新」，查询中禁用并改文案。 */
+@Composable
+private fun BalanceRefreshButton(
+    accent: List<Color>,
+    loading: Boolean,
+    first: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .height(30.dp)
+            .clickable(enabled = !loading, role = Role.Button, onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = if (loading) {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        } else {
+            Color.Transparent
+        },
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (loading) "查询中…" else if (first) "查询" else "刷新",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (loading) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    accent.last()
+                },
+            )
+        }
     }
 }
 

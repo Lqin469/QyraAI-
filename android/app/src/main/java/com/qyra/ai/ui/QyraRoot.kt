@@ -52,6 +52,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -60,6 +61,7 @@ import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
@@ -115,6 +117,9 @@ import com.qyra.ai.ui.components.QyraSessionActionSheet
 import com.qyra.ai.ui.components.QyraSessionSearchField
 import com.qyra.ai.ui.components.QyraSessionSlots
 import com.qyra.ai.ui.components.qyraSessionGroups
+import com.qyra.ai.ui.config.QyraBalanceApi
+import com.qyra.ai.ui.config.QyraBalanceHub
+import com.qyra.ai.ui.config.QyraBalanceState
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.QyraModelOption
 import com.qyra.ai.ui.config.QyraSkill
@@ -126,6 +131,7 @@ import com.qyra.ai.ui.screens.TerminalScreen
 import com.qyra.ai.ui.screens.WorkspaceScreen
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
+import com.qyra.ai.ui.theme.qyraStatusColor
 import com.qyra.ai.ui.theme.qyraSurfaceIsLight
 import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.android.RenderMode
@@ -453,6 +459,7 @@ fun QyraRoot(
                     mode = mode,
                     // 侧栏底部的「模型与参数」快捷入口要显示当前模型名，直接透传已保存的配置。
                     modelName = modelLabel(config.model),
+                    onBalanceRefresh = { QyraBalanceHub.refresh(config) },
                     groups = sessionGroups,
                     total = sessions.size,
                     activeId = activeSessionId,
@@ -542,6 +549,7 @@ fun QyraRoot(
                     tab = tab,
                     mode = mode,
                     modelName = modelLabel(config.model),
+                    onBalanceRefresh = { QyraBalanceHub.refresh(config) },
                     groups = sessionGroups,
                     total = sessions.size,
                     activeId = activeSessionId,
@@ -1171,6 +1179,8 @@ private fun Sidebar(
     tab: QyraTab,
     mode: QyraMode,
     modelName: String,
+    /** 点「余额」那行时向服务商查一次（命中缓存不重复请求的判据在 QyraBalanceHub）。 */
+    onBalanceRefresh: () -> Unit,
     /** 已过滤 + 已分组的结果（QyraRoot 算好传进来，抽屉与会话页共用同一份）。 */
     groups: List<QyraSessionGroup>,
     /** 未过滤的总条数，只用于空态判断与文案。 */
@@ -1309,6 +1319,15 @@ private fun Sidebar(
                     onDelete = onDeleteChecked,
                 )
             } else {
+                // 2.9：余额放在「模型与参数」上面 —— 两者都是"看一眼就走"的状态卡，
+                // 但余额是"钱"，比参数更该先被看到；位置仍然在「设置」上方，
+                // 与 13-Qyaill 的侧栏口径一致（那里也是余额在设置上方）。
+                SidebarBalanceBar(
+                    mode = mode,
+                    onRefresh = onBalanceRefresh,
+                    modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
+                )
+                Spacer(Modifier.height(QyraTokens.GapSm))
                 SidebarConfigShortcut(
                     mode = mode,
                     modelName = modelName,
@@ -1473,6 +1492,80 @@ private fun SidebarConfigShortcut(
                 contentDescription = null,
                 modifier = Modifier.size(16.dp),
                 tint = qyraMutedColor(),
+            )
+        }
+    }
+}
+
+/**
+ * 侧栏底部「账户余额」一行（44 高，单行）。
+ *
+ * 为什么只给一行：抽屉底部原本就有「模型与参数」(68) + 「设置 / 关于」(89) = 165，
+ * 再塞一张双行卡会把会话列表挤到只剩三四行。余额的价值在"一眼知道还剩多少"，
+ * 明细（充值 / 赠送 / 更新时间 / 失败原因）全在设置页那张卡里 —— 这里只说结论。
+ *
+ * 三种状态（未查 / 查询中 / 已查）共用同一行高：查询前后布局不跳，用户的手不会点空。
+ * 结果读的是 [QyraBalanceHub.state]（进程级共享），所以抽屉查完，进设置页那一张
+ * 卡就已经是同一份结果，不需要再点一次。
+ */
+@Composable
+private fun SidebarBalanceBar(
+    mode: QyraMode,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val state = QyraBalanceHub.state
+    val loading = state is QyraBalanceState.Loading
+    val text = QyraBalanceApi.describe(state)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .pillPanel(RoundedCornerShape(QyraTokens.RadiusSm))
+            // 查询中禁用：连点会排出第二条请求，两条回来的顺序不保证。
+            .clickable(
+                enabled = !loading,
+                onClickLabel = if (state is QyraBalanceState.Idle) "查询账户余额" else "刷新账户余额",
+                role = Role.Button,
+                onClick = onRefresh,
+            )
+            // 整行合成一个节点：读屏一次读完"余额 ¥110.00"，而不是把金额和图标拆成两段。
+            .semantics(mergeDescendants = true) { contentDescription = text },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = QyraTokens.GapMd),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AccountBalanceWallet,
+                contentDescription = null,
+                modifier = Modifier.size(17.dp),
+                // 模式渐变尾色：与顶栏、抽屉图标同一套强调色，不引入第五种颜色。
+                tint = mode.colors.last(),
+            )
+            Spacer(Modifier.width(QyraTokens.GapSm))
+            Text(
+                text = text,
+                modifier = Modifier.weight(1f),
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                // 失败用 qyraStatusColor(Warn)：浅色主题下 Warn 只有 1.9:1，等于看不见，
+                // 那个函数会换成深金一档。不用红色 —— 这不是"出事了"，是"还没查到"。
+                color = if (state is QyraBalanceState.Fail) {
+                    qyraStatusColor(QyraTokens.Warn)
+                } else {
+                    scheme.onSurface
+                },
+            )
+            Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+                tint = if (loading) scheme.onSurfaceVariant.copy(alpha = 0.4f) else qyraMutedColor(),
             )
         }
     }
