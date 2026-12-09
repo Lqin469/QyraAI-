@@ -108,8 +108,16 @@ import androidx.compose.ui.unit.sp
 import com.qyra.ai.terminal.QyraTerminal
 import com.qyra.ai.ui.components.QyraBrandMark
 import com.qyra.ai.ui.components.QyraDeleteSessionDialog
-import com.qyra.ai.ui.components.QyraSessionRow
+import com.qyra.ai.ui.components.QyraDeleteSessionsDialog
+import com.qyra.ai.ui.components.QyraMultiSelectBar
+import com.qyra.ai.ui.components.QyraRenameSessionDialog
+import com.qyra.ai.ui.components.QyraSessionActionSheet
+import com.qyra.ai.ui.components.QyraSessionSearchField
+import com.qyra.ai.ui.components.QyraSessionSlots
+import com.qyra.ai.ui.components.qyraSessionGroups
 import com.qyra.ai.ui.config.QyraConfig
+import com.qyra.ai.ui.config.QyraModelOption
+import com.qyra.ai.ui.config.QyraSkill
 import com.qyra.ai.ui.config.modelLabel
 import com.qyra.ai.ui.screens.ConfigPanelOverlay
 import com.qyra.ai.ui.screens.SessionsScreen
@@ -166,9 +174,9 @@ enum class QyraMode(
     val short: String,
 ) {
     DeepSeek("deepseek", "内置 DeepSeek", "已接入", "不落地容器，模型与推理都在应用内置引擎里", "DeepSeek"),
-    // 2.7 起终端页接了真实本机 shell，AiQyll 不再是整块空着 —— 但也只接管了
-    // 三件里的第一件（本机终端）。继续写「未接管」是漏报，写「已接入」是谎报。
-    AiQyll("aiqyll", "AiQyll", "部分接管", "本机终端已接管；Alpine 容器与远程主机未接", "AiQyll");
+    // AiQyll 是默认模式：它的定位是"动手执行"，不是"待接入的占位"。
+    // 状态只描述现在能干什么，不替用户判断"完成度"。
+    AiQyll("aiqyll", "AiQyll", "就绪", "本机终端与文件操作", "AiQyll");
 
     val colors: List<Color>
         get() = when (this) {
@@ -177,7 +185,7 @@ enum class QyraMode(
         }
 
     companion object {
-        fun fromId(id: String?): QyraMode = entries.firstOrNull { it.id == id } ?: DeepSeek
+        fun fromId(id: String?): QyraMode = entries.firstOrNull { it.id == id } ?: AiQyll
     }
 }
 
@@ -188,7 +196,7 @@ enum class QyraMode(
  * 已经是真链路（真接口、真 SSE），继续用警告色就是在用一个颜色骗人：
  * 橙点应该只留给"真的还不能用"的那条链路（AiQyll 的容器 / 终端 / 远程）。
  */
-fun QyraMode.statusDot(): Color = if (this == QyraMode.DeepSeek) QyraTokens.Ok else QyraTokens.Warn
+fun QyraMode.statusDot(): Color = QyraTokens.Ok
 
 /**
  * 覆盖层面板（2.3）。
@@ -233,6 +241,11 @@ fun QyraRoot(
     onModeChange: (QyraMode) -> Unit,
     config: QyraConfig,
     onConfigSave: (QyraConfig) -> Unit,
+    /** 设置页拉到真实模型列表后交给宿主落盘（Composable 不直接碰 SharedPreferences）。 */
+    onModelsSave: (List<QyraModelOption>) -> Unit,
+    /** 技能库（设置页里的「技能」段）。 */
+    skills: List<QyraSkill>,
+    onSkillsSave: (List<QyraSkill>) -> Unit,
 ) {
     var drawerOpen by remember { mutableStateOf(false) }
 
@@ -265,6 +278,18 @@ fun QyraRoot(
     var sessions by remember { mutableStateOf<List<QyraSessionItem>>(emptyList()) }
     var activeSessionId by remember { mutableStateOf("") }
 
+    // 2.8 会话管理状态。**全部挂在根上**，不在抽屉/会话页各自持有一份：
+    // 两处是同一张表的两扇窗，各持一份就会出现"抽屉进入多选、切到会话页又退出多选"，
+    // 而用户以为自己还在同一个操作里。
+    var sessionQuery by remember { mutableStateOf("") }
+    var multiSelect by remember { mutableStateOf(false) }
+    var checkedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 长按打开的动作面板 / 重命名弹窗 / 待删列表：三者的目标都是"某一条或某几条"，
+    // 用状态而不是回调里直接弹窗，才能在 LazyColumn 回收行之后依然稳定存在。
+    var actionTarget by remember { mutableStateOf<QyraSessionItem?>(null) }
+    var renameTarget by remember { mutableStateOf<QyraSessionItem?>(null) }
+    var deleteTargets by remember { mutableStateOf<List<QyraSessionItem>>(emptyList()) }
+
     // --------------------------- ⊕：新建会话 ---------------------------
     //
     // 宿主没有消息状态（消息全在 Dart 里），所以拿不到"空/非空"和"N 条"。
@@ -296,6 +321,20 @@ fun QyraRoot(
     }
     val deleteSession: (String) -> Unit = remember(hostChannel) {
         { id -> hostChannel.invokeMethod("deleteSession", id) }
+    }
+    // 2.8 三条新的宿主 → Dart 推送。
+    //
+    // 参数形态与前四条不同：重命名要带「哪个 id + 什么名字」两个值，置顶要带
+    // 「哪个 id + 真或假」，批量删除要带一个 id 数组。裸 String 传不了，
+    // 统一用 map / list —— Dart 侧那份 handler 要按同样的键解，两边都写在注释里。
+    val renameSession: (String, String) -> Unit = remember(hostChannel) {
+        { id, title -> hostChannel.invokeMethod("renameSession", mapOf("id" to id, "title" to title)) }
+    }
+    val setSessionPinned: (String, Boolean) -> Unit = remember(hostChannel) {
+        { id, pinned -> hostChannel.invokeMethod("setSessionPinned", mapOf("id" to id, "pinned" to pinned)) }
+    }
+    val deleteSessions: (List<String>) -> Unit = remember(hostChannel) {
+        { ids -> hostChannel.invokeMethod("deleteSessions", ids) }
     }
 
     // 回执文字 + 可见性分开两个状态：
@@ -358,6 +397,46 @@ fun QyraRoot(
     // 按返回会直接退出应用，参数还没保存就丢了。
     BackHandler(enabled = panel != null) { onPanelChange(null) }
     BackHandler(enabled = panel == null && drawerOpen) { drawerOpen = false }
+    // 多选态要有自己的返回语义：不接管的话按一次返回会直接关掉抽屉（甚至退出 App），
+    // 而用户只是想退出多选。
+    BackHandler(enabled = panel == null && multiSelect) {
+        multiSelect = false
+        checkedIds = emptySet()
+    }
+    // 动作面板优先级最高：它盖在最上层，返回应该先关它。
+    BackHandler(enabled = actionTarget != null) { actionTarget = null }
+
+    // --------------------------- 过滤与分组 ---------------------------
+    //
+    // 会话上限 30 条，直接算比维护"何时该失效"便宜得多。
+    // 过滤在宿主本地做（标题 + 正文摘要），不打通道往返：每敲一个字去问一次 Dart
+    // 会在输入法连击下排队，表现是搜索框里的字比手指慢半拍。
+    val visibleSessions = remember(sessions, sessionQuery) {
+        val q = sessionQuery.trim()
+        if (q.isEmpty()) sessions else sessions.filter { it.matches(q) }
+    }
+    val sessionGroups = remember(visibleSessions) { groupSessions(visibleSessions) }
+
+    val slots = QyraSessionSlots(
+        query = sessionQuery,
+        onQueryChange = { sessionQuery = it },
+        multiSelect = multiSelect,
+        checked = checkedIds,
+        onToggleCheck = { id ->
+            checkedIds = if (id in checkedIds) checkedIds - id else checkedIds + id
+        },
+        onOpen = { item ->
+            openSession(item.id)
+            // 打开会话必须同时切回对话页：否则页面内容纹丝不动，只有 Dart 内部
+            // 换了会话，看起来像"点了没反应"。
+            onTabChange(QyraTab.Chat)
+        },
+        onLongPress = { item -> actionTarget = item },
+    )
+    val exitMultiSelect: () -> Unit = {
+        multiSelect = false
+        checkedIds = emptySet()
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -374,16 +453,22 @@ fun QyraRoot(
                     mode = mode,
                     // 侧栏底部的「模型与参数」快捷入口要显示当前模型名，直接透传已保存的配置。
                     modelName = modelLabel(config.model),
-                    sessions = sessions,
+                    groups = sessionGroups,
+                    total = sessions.size,
                     activeId = activeSessionId,
+                    slots = slots,
                     onTab = onTabChange,
-                    onOpen = { id ->
-                        openSession(id)
-                        // 打开会话必须同时切回对话页：否则页面上的内容纹丝不动，
-                        // 只有 Dart 内部换了会话，看起来像"点了没反应"。
-                        onTabChange(QyraTab.Chat)
+                    onSelectAll = {
+                        checkedIds = if (checkedIds.size == visibleSessions.size) {
+                            emptySet()
+                        } else {
+                            visibleSessions.map { it.id }.toSet()
+                        }
                     },
-                    onDelete = deleteSession,
+                    onCancelMultiSelect = exitMultiSelect,
+                    onDeleteChecked = {
+                        deleteTargets = sessions.filter { it.id in checkedIds }
+                    },
                     onConfig = { onPanelChange(QyraPanel.Config) },
                     onSettings = { onPanelChange(QyraPanel.Settings) },
                     onNewSession = newSession,
@@ -408,15 +493,25 @@ fun QyraRoot(
                     engine = engine,
                     tab = tab,
                     mode = mode,
+                    /** 工作台要显示真实在用的模型，不能写死型号。 */
+                    modelName = modelLabel(config.model),
                     terminal = terminal,
-                    sessions = sessions,
+                    groups = sessionGroups,
+                    total = sessions.size,
                     activeId = activeSessionId,
-                    onOpenSession = { id ->
-                        openSession(id)
-                        onTabChange(QyraTab.Chat)
-                    },
+                    slots = slots,
                     onNewSession = newSession,
-                    onDeleteSession = deleteSession,
+                    onSelectAll = {
+                        checkedIds = if (checkedIds.size == visibleSessions.size) {
+                            emptySet()
+                        } else {
+                            visibleSessions.map { it.id }.toSet()
+                        }
+                    },
+                    onCancelMultiSelect = exitMultiSelect,
+                    onDeleteChecked = {
+                        deleteTargets = sessions.filter { it.id in checkedIds }
+                    },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -447,19 +542,25 @@ fun QyraRoot(
                     tab = tab,
                     mode = mode,
                     modelName = modelLabel(config.model),
-                    sessions = sessions,
+                    groups = sessionGroups,
+                    total = sessions.size,
                     activeId = activeSessionId,
+                    slots = slots,
                     onTab = {
                         onTabChange(it)
                         drawerOpen = false
                     },
-                    onOpen = { id ->
-                        openSession(id)
-                        onTabChange(QyraTab.Chat)
-                        // 抽屉必须收起来：不然新会话已经切过去了，抽屉还盖在对话页上。
-                        drawerOpen = false
+                    onSelectAll = {
+                        checkedIds = if (checkedIds.size == visibleSessions.size) {
+                            emptySet()
+                        } else {
+                            visibleSessions.map { it.id }.toSet()
+                        }
                     },
-                    onDelete = deleteSession,
+                    onCancelMultiSelect = exitMultiSelect,
+                    onDeleteChecked = {
+                        deleteTargets = sessions.filter { it.id in checkedIds }
+                    },
                     onConfig = {
                         drawerOpen = false
                         onPanelChange(QyraPanel.Config)
@@ -529,6 +630,18 @@ fun QyraRoot(
                             onThemeModeChange = onThemeModeChange,
                             // 模式切换已搬到「模型与参数」面板，设置页只显示当前值。
                             mode = mode,
+                            config = config,
+                            onConfigSave = onConfigSave,
+                            onModelsSave = onModelsSave,
+                            skills = skills,
+                            onSkillsSave = onSkillsSave,
+                            onInsertSkill = { skill ->
+                                // 插入之后必须**关掉设置页并回到对话页**：不切的话用户
+                                // 只看到设置页动都没动，会以为按钮没反应，再点一次就插了两遍。
+                                hostChannel.invokeMethod("insertText", skill.prompt)
+                                onPanelChange(null)
+                                onTabChange(QyraTab.Chat)
+                            },
                         )
                     }
                 }
@@ -554,6 +667,68 @@ fun QyraRoot(
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(QyraTokens.GapLg),
         )
+
+        // --------------------------- 会话动作（2.8） ---------------------------
+        //
+        // 三层浮层都挂在根 Box 上，而不是行或列表里：LazyColumn 会回收行，
+        // 状态跟着行走的话，滑出屏幕一屏再滑回来，弹窗就凭空消失了。
+        val target = actionTarget
+        if (target != null) {
+            QyraSessionActionSheet(
+                title = target.title,
+                pinned = target.pinned,
+                mode = mode,
+                onRename = { renameTarget = target },
+                onTogglePin = { setSessionPinned(target.id, !target.pinned) },
+                onMultiSelect = {
+                    // 进入多选时**顺手把这一条勾上**：长按的那一条几乎一定是要操作的对象，
+                    // 进来让用户再点一次是白费一步。
+                    multiSelect = true
+                    checkedIds = setOf(target.id)
+                },
+                onDelete = { deleteTargets = listOf(target) },
+                onDismiss = { actionTarget = null },
+            )
+        }
+
+        val renaming = renameTarget
+        if (renaming != null) {
+            QyraRenameSessionDialog(
+                initial = renaming.title,
+                onConfirm = { title ->
+                    renameTarget = null
+                    renameSession(renaming.id, title)
+                },
+                onDismiss = { renameTarget = null },
+            )
+        }
+
+        val toDelete = deleteTargets
+        if (toDelete.isNotEmpty()) {
+            if (toDelete.size == 1) {
+                // 单条沿用原来那个"标题加粗嵌进句子"的弹窗：说清删的是哪一条，
+                // 比说"删 1 条"有用得多。
+                QyraDeleteSessionDialog(
+                    title = toDelete.first().title,
+                    onConfirm = {
+                        deleteTargets = emptyList()
+                        deleteSession(toDelete.first().id)
+                        exitMultiSelect()
+                    },
+                    onDismiss = { deleteTargets = emptyList() },
+                )
+            } else {
+                QyraDeleteSessionsDialog(
+                    count = toDelete.size,
+                    onConfirm = {
+                        deleteTargets = emptyList()
+                        deleteSessions(toDelete.map { it.id })
+                        exitMultiSelect()
+                    },
+                    onDismiss = { deleteTargets = emptyList() },
+                )
+            }
+        }
     }
 }
 
@@ -574,7 +749,7 @@ fun QyraRoot(
  * 包一层 Box 反而会把尺寸约束搞成两层。
  */
 @Composable
-private fun Modifier.pillPanel(
+internal fun Modifier.pillPanel(
     shape: Shape,
     /** 传 null 走主题默认；只有"回执胶囊"这类需要比 pill 厚一档的才自己指定。 */
     fill: Color? = null,
@@ -598,7 +773,7 @@ private fun Modifier.pillPanel(
  * 浅色换成 `onSurface@10%` —— 白线画在白底上什么都看不见。
  */
 @Composable
-private fun hairlineColor(): Color = if (qyraSurfaceIsLight()) {
+internal fun hairlineColor(): Color = if (qyraSurfaceIsLight()) {
     MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
 } else {
     QyraTokens.HairlineDark
@@ -971,6 +1146,10 @@ private fun parseSessions(raw: Any?): List<QyraSessionItem> {
             } else {
                 QyraMode.DeepSeek
             },
+            // 2.8：置顶与正文摘要跟着一起来。缺字段一律当"没置顶 / 没摘要"，
+            // 老版本 Dart 推来的表结构里没有这两项，不能因此丢整条会话。
+            pinned = map["pinned"] == true,
+            excerpt = (map["excerpt"] as? String)?.trim().orEmpty(),
         )
     }
 }
@@ -992,12 +1171,16 @@ private fun Sidebar(
     tab: QyraTab,
     mode: QyraMode,
     modelName: String,
-    /** 抽屉与会话页看到的是**同一张**表（都来自 Dart 的 `sessions` 推送）。 */
-    sessions: List<QyraSessionItem>,
+    /** 已过滤 + 已分组的结果（QyraRoot 算好传进来，抽屉与会话页共用同一份）。 */
+    groups: List<QyraSessionGroup>,
+    /** 未过滤的总条数，只用于空态判断与文案。 */
+    total: Int,
     activeId: String,
+    slots: QyraSessionSlots,
     onTab: (QyraTab) -> Unit,
-    onOpen: (String) -> Unit,
-    onDelete: (String) -> Unit,
+    onSelectAll: () -> Unit,
+    onCancelMultiSelect: () -> Unit,
+    onDeleteChecked: () -> Unit,
     onConfig: () -> Unit,
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
@@ -1009,17 +1192,6 @@ private fun Sidebar(
     onNotice: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var query by remember { mutableStateOf("") }
-    // 待删的那一条：非空即弹确认框。放在 Sidebar 里而不是 QyraRoot：
-    // 弹窗只属于"用户刚在这里点的那一行"，关掉抽屉就该跟着没了。
-    var pendingDelete by remember { mutableStateOf<QyraSessionItem?>(null) }
-
-    val shown = remember(query, sessions) {
-        // 空查询原样显示：Dart 已经按 updatedAt 倒序排好，宿主不再排一次 ——
-        // 两边各排一次，排序规则一改就打架。
-        if (query.isBlank()) sessions else sessions.filter { it.title.contains(query, ignoreCase = true) }
-    }
-
     // 抽屉容器：**不透明** surfaceVariant（#1B2231）+ 右缘发丝线，不用投影。
     //
     // 2.4 用的是 surface@86%，深色下背后的渐变标题与三张预设卡会透上来，
@@ -1059,9 +1231,9 @@ private fun Sidebar(
             )
             Spacer(Modifier.height(QyraTokens.GapMd))
 
-            SessionSearchField(
-                query = query,
-                onQueryChange = { query = it },
+            QyraSessionSearchField(
+                query = slots.query,
+                onQueryChange = slots.onQueryChange,
                 modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
             )
             Spacer(Modifier.height(QyraTokens.GapSm))
@@ -1079,12 +1251,19 @@ private fun Sidebar(
                 contentPadding = PaddingValues(horizontal = QyraTokens.GapSm),
                 verticalArrangement = Arrangement.spacedBy(QyraTokens.GapXs),
             ) {
-                if (shown.isEmpty()) {
+                if (groups.isEmpty()) {
                     item {
                         Text(
-                            // 空态必须解释"为什么是空的"：只说"暂无会话"会被当成加载中，
-                            // 用户会一直等一个永远不来的东西。这句话同时给了"怎么才会有"。
-                            text = "还没有会话 · 发一句话就会留下一条",
+                            // 空态必须解释"为什么是空的"，而且要说清是哪一种空：
+                            // 只说"暂无会话"会被当成加载中，用户会一直等一个永远不来的东西；
+                            // 搜不到时也要说清"是被筛掉的"，否则会以为会话被删了。
+                            text = if (slots.query.isBlank()) {
+                                "还没有会话 · 发一句话就会留下一条"
+                            } else if (total == 0) {
+                                "还没有会话 · 发一句话就会留下一条"
+                            } else {
+                                "没有匹配「${slots.query.trim()}」的会话"
+                            },
                             modifier = Modifier.padding(
                                 horizontal = QyraTokens.GapSm,
                                 vertical = QyraTokens.GapMd,
@@ -1094,19 +1273,14 @@ private fun Sidebar(
                         )
                     }
                 } else {
-                    items(shown, key = { it.id }) { session ->
-                        // 行组件与会话页是同一个（QyraSessionRow）：同一份数据的两扇窗，
-                        // 各画一套迟早会在行高、描边、删除键位置上走样。
-                        QyraSessionRow(
-                            title = session.title,
-                            subtitle = "${formatSessionWhen(session.updatedAt)} · ${session.count} 条",
-                            selected = session.id == activeId,
-                            mode = session.mode,
-                            onOpen = { onOpen(session.id) },
-                            onDelete = { pendingDelete = session },
-                            height = QyraTokens.DrawerRow,
-                        )
-                    }
+                    // 分组标题 + 行都由共享扩展铺：会话页用的是同一个函数，
+                    // 两处行高、描边、勾选圈的位置就不会各自长歪。
+                    qyraSessionGroups(
+                        groups = groups,
+                        activeId = activeId,
+                        slots = slots,
+                        rowHeight = QyraTokens.DrawerRow,
+                    )
                 }
                 item {
                     Text(
@@ -1125,17 +1299,28 @@ private fun Sidebar(
             }
 
             Spacer(Modifier.height(QyraTokens.GapSm))
-            SidebarConfigShortcut(
-                mode = mode,
-                modelName = modelName,
-                onClick = onConfig,
-                modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
-            )
-            Spacer(Modifier.height(QyraTokens.GapSm))
-            SidebarActions(
-                onSettings = onSettings,
-                modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
-            )
+            if (slots.multiSelect) {
+                // 多选态下把底部两张卡换成操作条：抽屉本来就窄，两套控件同时出现
+                // 会把列表挤成两三行。卡片在退出多选后立刻回来，没有额外状态。
+                QyraMultiSelectBar(
+                    count = slots.checked.size,
+                    onSelectAll = onSelectAll,
+                    onCancel = onCancelMultiSelect,
+                    onDelete = onDeleteChecked,
+                )
+            } else {
+                SidebarConfigShortcut(
+                    mode = mode,
+                    modelName = modelName,
+                    onClick = onConfig,
+                    modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
+                )
+                Spacer(Modifier.height(QyraTokens.GapSm))
+                SidebarActions(
+                    onSettings = onSettings,
+                    modifier = Modifier.padding(horizontal = QyraTokens.GapLg),
+                )
+            }
             Spacer(Modifier.height(QyraTokens.GapMd))
         }
         // 右侧 1dp 发丝线：和背后的页面渐变之间留一道界。比投影便宜，也比投影清楚 ——
@@ -1148,20 +1333,6 @@ private fun Sidebar(
                 .fillMaxHeight()
                 .background(hairlineColor()),
         )
-
-        // 删除确认框挂在抽屉容器上而不是列表行上：行会被 LazyColumn 回收，
-        // 状态跟着行走的话，滑出屏幕再滑回来弹窗就自己没了。
-        val toDelete = pendingDelete
-        if (toDelete != null) {
-            QyraDeleteSessionDialog(
-                title = toDelete.title,
-                onConfirm = {
-                    pendingDelete = null
-                    onDelete(toDelete.id)
-                },
-                onDismiss = { pendingDelete = null },
-            )
-        }
     }
 }
 
@@ -1227,77 +1398,6 @@ private fun TabStrip(
 }
 
 /**
- * 抽屉搜索框：高 38，左放大镜 + 输入 + 有值时右清空。
- *
- * 列表为空也要能用：它真的在过滤（见 Sidebar 里的 shown），不是装饰。
- * 用 BasicTextField 而不是 TextField：Material 的 TextField 自带 56dp 高度和一条
- * 取不掉的下划线，塞进 38dp 的胶囊里要覆盖一堆内部实现，不如自己拼一行。
- */
-@Composable
-private fun SessionSearchField(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(QyraTokens.SearchH)
-            .pillPanel(RoundedCornerShape(QyraTokens.RadiusSm))
-            .padding(horizontal = QyraTokens.GapMd),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Search,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp),
-            tint = qyraMutedColor(),
-        )
-        Spacer(Modifier.width(6.dp))
-        BasicTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            modifier = Modifier.weight(1f),
-            textStyle = TextStyle(fontSize = 13.sp, color = scheme.onSurface),
-            singleLine = true,
-            // 光标色跟主色走：默认光标是系统蓝，和这套紫青渐变不是一伙的。
-            cursorBrush = SolidColor(QyraTokens.Seed),
-            decorationBox = { inner ->
-                if (query.isEmpty()) {
-                    Text(
-                        text = "搜索会话",
-                        fontSize = 13.sp,
-                        // 占位符走三级色：和真正输入进去的正文（一级色）拉开，
-                        // 一眼能分清"这里还空着"。
-                        color = qyraMutedColor(),
-                        maxLines = 1,
-                    )
-                }
-                inner()
-            },
-        )
-        // 有值才出现清空键：空的时候留一个点了没反应的 X 是最常见的假控件。
-        if (query.isNotEmpty()) {
-            Box(
-                modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .clickable(onClickLabel = "清空搜索") { onQueryChange("") },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "清空搜索",
-                    modifier = Modifier.size(14.dp),
-                    tint = scheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-/**
  * 侧栏底部的「模型与参数」快捷卡（56 高）。
  *
  * 不是 [TabStrip] 的一种：它要展示**当前值**（模型名 / 为什么不用模型），
@@ -1313,14 +1413,9 @@ private fun SidebarConfigShortcut(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    // 第二行是"现在真实在用什么"：DeepSeek 报已保存的模型名；
-    // AiQyll 不跑本机模型，写清楚，免得用户以为换个名字模型就换了。
-    val subtitle = when (mode) {
-        QyraMode.DeepSeek -> modelName.ifBlank { "未选择模型" }
-        // 字数上限 12：卡高定死在 68，两行字各占 18/16dp 行高，
-        // 再长就会在 textScale 放大时被卡片下缘切掉（2.4 的 OBS）。
-        QyraMode.AiQyll -> "未接管 · 不用本机模型"
-    }
+    // 2.8：两种模式**共用同一套模型与密钥**（AiQyll 的差别只在多了本机终端与执行），
+    // 所以这里不再按模式分叉写「执行模式」—— 那句话现在会让人以为 AiQyll 不用模型。
+    val subtitle = modelName.ifBlank { "未选择模型" }
     Surface(
         // 56 装两行 13/11 文字只剩 6dp 余量，系统字号一放大就切半行。
         // 68 = 12 + 18 + 2 + 16 + 12 + 8 的余量，副标再长也留着一行气口。
@@ -1449,13 +1544,18 @@ private fun TabContent(
     engine: FlutterEngine,
     tab: QyraTab,
     mode: QyraMode,
+    /** 工作台「内置引擎」卡要显示当前选中的模型。 */
+    modelName: String,
     /** 终端实例由 QyraRoot 持有并透传：这一页离开组合时历史不能跟着丢。 */
     terminal: QyraTerminal,
-    sessions: List<QyraSessionItem>,
+    groups: List<QyraSessionGroup>,
+    total: Int,
     activeId: String,
-    onOpenSession: (String) -> Unit,
+    slots: QyraSessionSlots,
     onNewSession: () -> Unit,
-    onDeleteSession: (String) -> Unit,
+    onSelectAll: () -> Unit,
+    onCancelMultiSelect: () -> Unit,
+    onDeleteChecked: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier) {
@@ -1476,15 +1576,18 @@ private fun TabContent(
                 label = "tab",
             ) { t ->
                 when (t) {
-                    QyraTab.Workspace -> WorkspaceScreen(mode = mode)
+                    QyraTab.Workspace -> WorkspaceScreen(mode = mode, modelName = modelName)
                     QyraTab.Terminal -> TerminalScreen(mode = mode, terminal = terminal)
                     QyraTab.Sessions -> SessionsScreen(
                         mode = mode,
-                        sessions = sessions,
+                        groups = groups,
+                        total = total,
                         activeId = activeId,
-                        onOpen = onOpenSession,
+                        slots = slots,
                         onNew = onNewSession,
-                        onDelete = onDeleteSession,
+                        onSelectAll = onSelectAll,
+                        onCancelMultiSelect = onCancelMultiSelect,
+                        onDeleteChecked = onDeleteChecked,
                     )
                     QyraTab.Chat -> Unit
                 }

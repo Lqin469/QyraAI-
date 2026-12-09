@@ -15,6 +15,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:dsh_app/qyra/input/qyra_document_picker.dart';
 import 'package:dsh_app/qyra/shell/qyra_chat_shell.dart';
@@ -45,6 +46,10 @@ class _FakeHost extends QyraHost {
   void Function(String id)? _onOpenSession;
   void Function()? _onNewSession;
   void Function(String id)? _onDeleteSession;
+  void Function(String id, String title)? _onRenameSession;
+  void Function(String id, bool pinned)? _onSetPinned;
+  void Function(List<String> ids)? _onDeleteSessions;
+  void Function(String text)? _onInsertText;
 
   @override
   Future<void> openPanel(String panel) async => panels.add(panel);
@@ -84,6 +89,11 @@ class _FakeHost extends QyraHost {
     void Function(String id)? onOpenSession,
     void Function()? onNewSession,
     void Function(String id)? onDeleteSession,
+    // 2.8 新增的三条 + 技能插入：假宿主只登记，不驱动。
+    void Function(String id, String title)? onRenameSession,
+    void Function(String id, bool pinned)? onSetPinned,
+    void Function(List<String> ids)? onDeleteSessions,
+    void Function(String text)? onInsertText,
   }) {
     _onMode = onMode;
     _onConfig = onConfig;
@@ -93,6 +103,10 @@ class _FakeHost extends QyraHost {
     _onOpenSession = onOpenSession;
     _onNewSession = onNewSession;
     _onDeleteSession = onDeleteSession;
+    _onRenameSession = onRenameSession;
+    _onSetPinned = onSetPinned;
+    _onDeleteSessions = onDeleteSessions;
+    _onInsertText = onInsertText;
   }
 
   /// 兼容旧调用点：只关心模式的注册仍然走这条。
@@ -133,8 +147,20 @@ class _FakeHost extends QyraHost {
   /// 模拟抽屉的「新对话」。
   void pushNewSession() => _onNewSession?.call();
 
-  /// 模拟抽屉长按删除。
+  /// 模拟旧版单条删除（2.8 起 UI 走批量接口，通道方法仍保留）。
   void pushDeleteSession(String id) => _onDeleteSession?.call(id);
+
+  /// 模拟抽屉长按 → 重命名。
+  void pushRenameSession(String id, String title) => _onRenameSession?.call(id, title);
+
+  /// 模拟抽屉长按 → 置顶 / 取消置顶。
+  void pushSetPinned(String id, bool pinned) => _onSetPinned?.call(id, pinned);
+
+  /// 模拟多选批量删除。
+  void pushDeleteSessions(List<String> ids) => _onDeleteSessions?.call(ids);
+
+  /// 模拟设置页点「插入到输入框」。
+  void pushInsertText(String text) => _onInsertText?.call(text);
 }
 
 /// 假文件选择器：不发通道、直接给一份固定结果。
@@ -166,6 +192,8 @@ Widget _app(
   QyraAttachmentPicker? picker,
   _MemoryDraftSink? sink,
   String initialDraft = '',
+  // 这些用例测的是 DeepSeek 分支的文案与布局；显式钉住，默认值改成 AiQyll 也不受影响。
+  QyraMode mode = QyraMode.deepSeek,
 }) {
   return MaterialApp(
     debugShowCheckedModeBanner: false,
@@ -182,6 +210,7 @@ Widget _app(
       picker: picker ?? const QyraAttachmentPicker(),
       initialDraft: initialDraft,
       saveDraft: (sink ?? _MemoryDraftSink()).save,
+      initialMode: mode,
     ),
   );
 }
@@ -255,8 +284,10 @@ void main() {
     host.pushMode(QyraMode.aiQyll);
     await tester.pump(const Duration(milliseconds: 500));
 
-    expect(find.text('AiQyll · 部分接管'), findsOneWidget);
-    expect(find.text('在容器里跑一次构建'), findsOneWidget);
+    expect(find.text('AiQyll · 就绪'), findsOneWidget);
+    // 2.8：AiQyll 的预设改成三件本机真能做的事（原先写的是容器与远程主机，
+    // 那两条链路都还没接，挂在空态里等于承诺做不到的事）。
+    expect(find.text('看看工作目录里有什么'), findsOneWidget);
     expect(find.text('读一遍这个仓库'), findsNothing);
   });
 
@@ -642,5 +673,74 @@ void main() {
     await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, -220));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.getTopLeft(title).dy, lessThan(before));
+  });
+
+  // 2.8：会话管理的三个通道方法 —— 名字、置顶、批量删，都要真的改到会话上，
+  // 并且立刻回推给宿主（宿主据此重画抽屉，两处不能各记一份）。
+  testWidgets('宿主 renameSession / setSessionPinned / deleteSessions 都落到会话上', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    // 会话落盘要走 SharedPreferences：测试里不给 mock，`getInstance()` 会一直
+    // 挂着（假时钟里连 timeout 都不触发），`_sessionsReady` 永远是 false，
+    // 于是「推送」这条链路一条都跑不到 —— 这条用例会静默失败在 `isNotEmpty` 上。
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final host = _FakeHost();
+
+    await tester.pumpWidget(_app(host));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    await tester.enterText(find.byType(TextField), '第一句');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump(const Duration(milliseconds: 100));
+    // 会话落盘是 600ms 防抖（_sessionDebounce），推送在防抖之后才发生。
+    await tester.pump(const Duration(milliseconds: 1200));
+    expect(host.pushedSessions, isNotEmpty, reason: '发完消息应把会话清单推给宿主');
+    final id = host.pushedSessions.last.first['id']! as String;
+
+    // ① 重命名：列表标题跟上，推送里带 customTitle。
+    host.pushRenameSession(id, '改过的名字');
+    await tester.pump(const Duration(milliseconds: 200));
+    final renamed = host.pushedSessions.last.firstWhere((e) => e['id'] == id);
+    expect(renamed['title'], '改过的名字');
+
+    // ② 置顶：pinned 落进推送，且排在第一位（置顶优先）。
+    host.pushSetPinned(id, true);
+    await tester.pump(const Duration(milliseconds: 200));
+    final pinned = host.pushedSessions.last.first;
+    expect(pinned['id'], id);
+    expect(pinned['pinned'], isTrue);
+
+    // ③ 批量删除：推上来的清单里不再有这条。
+    host.pushDeleteSessions(<String>[id]);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      host.pushedSessions.last.where((e) => e['id'] == id),
+      isEmpty,
+      reason: '删掉的会话不能还留在推送里',
+    );
+  });
+
+  // 2.8：技能「插入到输入框」是**追加**，不是替换 —— 用户可能已经写了一半。
+  testWidgets('宿主 insertText：追加到已有草稿，光标落末尾', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    final host = _FakeHost();
+
+    await tester.pumpWidget(_app(host));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    await tester.enterText(find.byType(TextField), '帮我');
+    await tester.pump(const Duration(milliseconds: 100));
+
+    host.pushInsertText('审一遍这段代码');
+    await tester.pump(const Duration(milliseconds: 200));
+
+    final field = tester.widget<TextField>(find.byType(TextField));
+    // 段落之间空一行：技能正文是一整块提示词，紧贴上文会读成一句话。
+    const expected = '帮我\n\n审一遍这段代码';
+    expect(field.controller?.text, expected);
+    expect(field.controller?.selection.baseOffset, expected.length);
   });
 }

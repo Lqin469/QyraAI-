@@ -60,11 +60,17 @@ class QyraSessionEntry {
     required this.updatedAt,
     required this.messages,
     this.modeId,
+    this.pinned = false,
+    this.customTitle,
   });
 
   final String id;
 
   /// 抽屉里显示的一行字，由 [QyraSessionStore.titleFor] 算出。
+  ///
+  /// 2.8 起它只是**自动标题**：用户重命名过之后，界面上显示的是 [displayTitle]。
+  /// 两份分开存而不是直接覆盖 [title]，是为了让"改回自动标题"仍然可能 ——
+  /// 只留一份的话，用户一旦重命名，原来那句首问就永久丢了。
   final String title;
 
   /// 最后一条消息的时间（ms since epoch），列表按它倒序。
@@ -75,11 +81,48 @@ class QyraSessionEntry {
   /// 这个会话的主模式，用于恢复后把模式段控拨回去。
   final String? modeId;
 
+  /// 是否置顶（2.8）。置顶的排在最前、单独一组，且不受时间分组影响。
+  final bool pinned;
+
+  /// 用户手动起的名字（2.8）。null / 空白 = 没重命名过，用 [title]。
+  final String? customTitle;
+
+  /// 界面上该显示的名字：手动的优先，其次自动标题。
+  String get displayTitle {
+    final custom = customTitle?.trim();
+    if (custom != null && custom.isNotEmpty) return custom;
+    return title;
+  }
+
+  /// 正文摘要（2.8）：最后一条**用户消息**压成一行、截到 80 字。
+  ///
+  /// 用最后一条用户消息而不是最后一条消息：助手回复往往很长且以代码结尾，
+  /// 拿它当摘要几乎必然是一行 ``` 或一句"以上就是"。
+  /// 宿主靠它做"按内容搜索"，所以不落盘 —— 它是 messages 的派生物，
+  /// 存一份只会多一处会过期的副本。
+  String get excerpt {
+    for (final message in messages.reversed) {
+      if (!message.fromUser) continue;
+      final normalized = message.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (normalized.isEmpty) continue;
+      final runes = normalized.runes.toList();
+      return runes.length <= 80
+          ? normalized
+          : '${String.fromCharCodes(runes.take(80))}…';
+    }
+    return '';
+  }
+
   QyraSessionEntry copyWith({
     String? title,
     int? updatedAt,
     List<QyraStoredMessage>? messages,
     String? modeId,
+    bool? pinned,
+    String? customTitle,
+    /// 清除重命名、回到自动标题。需要一个显式开关：`customTitle: null`
+    /// 在 copyWith 里与"不改这一项"无法区分。
+    bool clearCustomTitle = false,
   }) =>
       QyraSessionEntry(
         id: id,
@@ -87,6 +130,8 @@ class QyraSessionEntry {
         updatedAt: updatedAt ?? this.updatedAt,
         messages: messages ?? this.messages,
         modeId: modeId ?? this.modeId,
+        pinned: pinned ?? this.pinned,
+        customTitle: clearCustomTitle ? null : (customTitle ?? this.customTitle),
       );
 
   Map<String, Object?> toJson() => {
@@ -94,6 +139,8 @@ class QyraSessionEntry {
         'title': title,
         'updatedAt': updatedAt,
         if (modeId != null) 'modeId': modeId,
+        if (pinned) 'pinned': true,
+        if (customTitle != null && customTitle!.isNotEmpty) 'customTitle': customTitle,
         'messages': [for (final m in messages) m.toJson()],
       };
 }
@@ -183,6 +230,7 @@ abstract final class QyraSessionStore {
         final title = item['title'];
         final updatedAt = item['updatedAt'];
         final mode = item['modeId'];
+        final custom = item['customTitle'];
         items.add(
           QyraSessionEntry(
             id: id,
@@ -192,6 +240,10 @@ abstract final class QyraSessionStore {
                 : (updatedAt is num ? updatedAt.toInt() : 0),
             messages: messages,
             modeId: mode is String && mode.isNotEmpty ? mode : null,
+            // 老数据里没有这两项：缺字段一律当"没置顶 / 没重命名过"，
+            // 不能因为升级就把历史会话读丢（这正是宽容解析存在的意义）。
+            pinned: item['pinned'] == true,
+            customTitle: custom is String && custom.trim().isNotEmpty ? custom : null,
           ),
         );
       }

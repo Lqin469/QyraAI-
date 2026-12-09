@@ -83,7 +83,7 @@ Widget _app(QyraAttachmentPicker picker) {
       GlobalWidgetsLocalizations.delegate,
       GlobalCupertinoLocalizations.delegate,
     ],
-    home: QyraChatShell(host: _FakeHost(), picker: picker),
+    home: QyraChatShell(host: _FakeHost(), picker: picker, initialMode: QyraMode.deepSeek),
   );
 }
 

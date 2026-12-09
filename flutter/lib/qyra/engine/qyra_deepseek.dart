@@ -112,7 +112,7 @@ class QyraDeepSeekEngine {
   /// 页面已经主动不要了，再抛一个异常只会让 UI 弹一句"请求失败"）。
   Stream<String> stream(QyraChatRequest request) async* {
     if (!request.isReady) {
-      throw const QyraEngineException('还没有配置 API Key 或模型，先到「模型与参数」里填好');
+      throw const QyraEngineException('还没有配置 API Key 或模型，先到「设置 → 连接与密钥」里填好');
     }
     // 新的一条流顶掉旧的：不留两条同时在跑，否则切模式后旧回复还在往气泡里塞字。
     abort();
@@ -278,7 +278,7 @@ class QyraDeepSeekEngine {
     final hint = _serverHint(body);
     return switch (code) {
       400 => '请求被拒（400），多半是模型名或参数不被该端点接受$hint',
-      401 => '密钥无效或已过期（401），到「模型与参数」里重新填$hint',
+      401 => '密钥无效或已过期（401），到「设置 → 连接与密钥」里重新填$hint',
       402 => '账户余额不足（402），充值后再试$hint',
       403 => '这个密钥没有该模型的权限（403）$hint',
       404 => '端点不存在（404），检查 Base URL 是否少了或多了路径$hint',

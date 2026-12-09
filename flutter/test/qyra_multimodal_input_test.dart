@@ -79,7 +79,12 @@ Widget _app({QyraHost? host, QyraAttachmentPicker? picker, bool disableAnimation
               child: child ?? const SizedBox.shrink(),
             )
         : null,
-    home: QyraChatShell(host: host ?? _FakeHost(), picker: picker ?? const QyraAttachmentPicker()),
+    home: QyraChatShell(
+      host: host ?? _FakeHost(),
+      picker: picker ?? const QyraAttachmentPicker(),
+      // 这些用例测的是 DeepSeek 分支；钉住模式，默认值改成 AiQyll 也不受影响。
+      initialMode: QyraMode.deepSeek,
+    ),
   );
 }
 

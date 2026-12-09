@@ -51,13 +51,10 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -93,8 +90,6 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -271,7 +266,6 @@ private fun ConfigPanel(
     val sweep = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var saved by remember { mutableStateOf(false) }
-    var keyVisible by remember { mutableStateOf(false) }
 
     // 「已保存」只停留两秒：一直在的话，第二次保存就分不清是新结果还是旧残留。
     LaunchedEffect(saved) {
@@ -396,12 +390,6 @@ private fun ConfigPanel(
                         ) {
                             RunModeSection(mode = mode, onModeChange = onModeChange)
                             ModelSection(mode = mode, draft = draft)
-                            ConnectionSection(
-                                draft = draft,
-                                mode = mode,
-                                keyVisible = keyVisible,
-                                onToggleKeyVisible = { keyVisible = !keyVisible },
-                            )
                             Spacer(Modifier.height(QyraTokens.GapXs))
                         }
                         Box(
@@ -628,6 +616,14 @@ private fun ModelSection(mode: QyraMode, draft: ConfigDraft) {
         }
         Spacer(Modifier.height(QyraTokens.GapSm))
         Text(
+            // 2.8：密钥与 Base URL 搬到了「设置 → 连接与密钥」。
+            // 这里必须留一句指路，否则从对话页胶囊点进来的人会以为"密钥丢了"。
+            text = "密钥与 Base URL 在「设置 → 连接与密钥」里配，那页还能一键拉取模型列表。",
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(QyraTokens.GapSm))
+        Text(
             // 2.5 起这些参数是真的会进请求体（temperature / top_p / max_tokens 三项），
             // 但「上下文长度」只是记录，接口不接受这个字段 —— 所以分开说，不一起打包成"都会生效"。
             text = "Temperature / Top-P / 最大 Token 会随每次请求发出去；"
@@ -839,75 +835,6 @@ private fun NumberField(
     )
 }
 
-/** 【连接与密钥】：API Key（可切换明文）+ Base URL + 一句"未加密"的实话。 */
-@Composable
-private fun ConnectionSection(
-    draft: ConfigDraft,
-    mode: QyraMode,
-    keyVisible: Boolean,
-    onToggleKeyVisible: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    QyraCard {
-        Text(
-            text = "连接与密钥",
-            style = MaterialTheme.typography.titleMedium,
-            color = scheme.onSurface,
-        )
-        Spacer(Modifier.height(QyraTokens.GapMd))
-        OutlinedTextField(
-            value = draft.apiKey,
-            onValueChange = { draft.apiKey = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(text = "API Key", fontSize = 11.5.sp) },
-            placeholder = { Text(text = "sk-…", fontSize = 13.sp) },
-            singleLine = true,
-            shape = RoundedCornerShape(QyraTokens.RadiusSm),
-            textStyle = LocalTextStyle.current.copy(fontFamily = MonoFont, fontSize = 13.sp),
-            visualTransformation = if (keyVisible) {
-                VisualTransformation.None
-            } else {
-                PasswordVisualTransformation()
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            trailingIcon = {
-                IconButton(onClick = onToggleKeyVisible) {
-                    Icon(
-                        imageVector = if (keyVisible) {
-                            Icons.Rounded.VisibilityOff
-                        } else {
-                            Icons.Rounded.Visibility
-                        },
-                        contentDescription = if (keyVisible) "隐藏密钥" else "显示密钥",
-                        modifier = Modifier.size(18.dp),
-                        tint = mode.colors.last(),
-                    )
-                }
-            },
-        )
-        Spacer(Modifier.height(QyraTokens.GapSm))
-        OutlinedTextField(
-            value = draft.baseUrl,
-            onValueChange = { draft.baseUrl = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(text = "Base URL", fontSize = 11.5.sp) },
-            placeholder = { Text(text = "https://api.deepseek.com", fontSize = 13.sp) },
-            singleLine = true,
-            shape = RoundedCornerShape(QyraTokens.RadiusSm),
-            textStyle = LocalTextStyle.current.copy(fontFamily = MonoFont, fontSize = 13.sp),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-        )
-        Spacer(Modifier.height(QyraTokens.GapSm))
-        // 这句话不许软化：密钥就是明文躺在本机 XML 里。
-        Text(
-            text = "保存到本机 SharedPreferences，「未加密」。"
-                + "设备被 root、或被完整备份导出时，密钥可被直接读取。",
-            style = MaterialTheme.typography.bodySmall,
-            color = QyraTokens.Warn,
-        )
-    }
-}
-
 /** 底部：两秒的「已保存」+ 渐变保存键。上方一道 1dp 实线把按钮区和滚动区分开。 */
 @Composable
 private fun PanelFooter(mode: QyraMode, saved: Boolean, scrim: Boolean, onSave: () -> Unit) {
@@ -1039,10 +966,14 @@ private class ConfigDraft(initial: QyraConfig) {
     var topP by mutableStateOf(initial.topP)
     var maxTokens by mutableStateOf(initial.maxTokens.toString())
     var contextLength by mutableStateOf(initial.contextLength.toString())
-    var apiKey by mutableStateOf(initial.apiKey)
-    var baseUrl by mutableStateOf(initial.baseUrl)
 
-    /** 落地成可持久化的配置；空输入回落到上一个已保存的值，不要写 0 进去。 */
+    /**
+     * 落地成可持久化的配置；空输入回落到上一个已保存的值，不要写 0 进去。
+     *
+     * 2.8：`apiKey` / `baseUrl` 不在草稿里了 —— 它们在设置页改，这里原样透传
+     * `base` 的值。草稿继续持有这两项的话，面板一保存就会把用户在设置页刚粘的
+     * 密钥覆盖成"打开面板那一刻的旧值"，而这种丢密钥的 bug 极难复现。
+     */
     fun toConfig(base: QyraConfig, mode: QyraMode): QyraConfig = base.copy(
         mode = mode,
         model = model,
@@ -1050,7 +981,5 @@ private class ConfigDraft(initial: QyraConfig) {
         topP = topP,
         maxTokens = maxTokens.toIntOrNull() ?: base.maxTokens,
         contextLength = contextLength.toIntOrNull() ?: base.contextLength,
-        apiKey = apiKey.trim(),
-        baseUrl = baseUrl.trim().ifEmpty { base.baseUrl },
     )
 }

@@ -10,15 +10,16 @@ import com.qyra.ai.ui.QyraMode
  * 两者必须分开 —— 面板上写「DeepSeek-V3」，请求里必须发 `deepseek-chat`，
  * 拿显示名去请求会直接 400。
  *
- * 列表里只留 DeepSeek 官方两个模型：这个面板配的是"内置 DeepSeek"这条链路，
- * 塞进 GPT-4o / Claude 只会让用户以为换个名字就能用同一把密钥跑别家。
+ * 2.8 起这张表**不再写死**：设置页点一次「测试连接」，就用 `GET {base}/models`
+ * 拉回真实列表覆盖它（见 [QyraModels]）。内置两项只是"还没拉过 / 拉失败"的兜底。
  */
 data class QyraModelOption(val id: String, val label: String)
 
-val QyraModelOptions = listOf(
-    QyraModelOption("deepseek-chat", "DeepSeek-V3"),
-    QyraModelOption("deepseek-reasoner", "DeepSeek-R1（推理）"),
-)
+/**
+ * 当前生效的模型表。**读的是 [QyraModels.all]**，不是一个固定的 val ——
+ * 拉取成功后所有下拉框会自动看到新列表，不需要谁去手动刷新。
+ */
+val QyraModelOptions: List<QyraModelOption> get() = QyraModels.all()
 
 /**
  * 2.4 存的是显示名（"DeepSeek-V3"），2.5 存 id。
@@ -31,12 +32,12 @@ fun migrateModelId(stored: String): String {
     if (byId != null) return byId.id
     val byLabel = QyraModelOptions.firstOrNull { it.label == stored || it.label.startsWith(stored) }
     if (byLabel != null) return byLabel.id
-    return QyraModelOptions.first().id
+    // 2.8：拉回来的真实列表里可能就有用户上次选的模型，先按 id 认一遍再回落。
+    return QyraModels.normalize(stored)
 }
 
 /** 模型 id → 显示名；认不出就原样显示（用户可能手填了别的 id）。 */
-fun modelLabel(id: String): String =
-    QyraModelOptions.firstOrNull { it.id == id }?.label ?: id
+fun modelLabel(id: String): String = QyraModels.label(id)
 
 /**
  * 「模型与参数」面板的全部可持久化字段。
@@ -45,7 +46,7 @@ fun modelLabel(id: String): String =
  * 面板里改到一半的值不会污染已保存的配置（取消/关闭即丢弃）。
  */
 data class QyraConfig(
-    val mode: QyraMode = QyraMode.DeepSeek,
+    val mode: QyraMode = QyraMode.AiQyll,
     val model: String = QyraModelOptions.first().id,
     /** 0.0 精确 ↔ 2.0 创造。 */
     val temperature: Float = 0.7f,
@@ -73,6 +74,9 @@ class QyraConfigStore(context: Context) {
 
     fun load(): QyraConfig {
         val defaults = QyraConfig()
+        // **先装模型表再解析 config**：`migrateModelId` 要拿当前表去校验存下来的
+        // 模型 id，顺序反了就会把一个明明有效的 id（拉回来过的）判成脏数据。
+        QyraModels.install(loadModels())
         return QyraConfig(
             mode = QyraMode.fromId(prefs.getString(KEY_MODE, null)),
             model = migrateModelId(
@@ -125,6 +129,28 @@ class QyraConfigStore(context: Context) {
         prefs.edit().putInt(KEY_THEME_MODE, mode.coerceIn(0, 2)).apply()
     }
 
+    /**
+     * 已拉取的模型 id 列表。空 = 从没拉过（新装 / 没填密钥 / 拉取一直失败）。
+     *
+     * 只存 id 不存 label：label 是**由 id 推出来的**（[QyraModels.label]），
+     * 存两份迟早不一致 —— 改一次友好名就要重写一遍历史数据。
+     */
+    fun loadModels(): List<QyraModelOption> {
+        val raw = prefs.getString(KEY_MODELS, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
+        // 逗号分隔而不是 JSON：id 里不会有逗号（厂商的命名习惯决定），
+        // 省掉一次 encode/decode，也就少一处能把列表读成空的失败点。
+        val ids = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (ids.isEmpty()) return emptyList()
+        return ids.map { QyraModelOption(id = it, label = QyraModels.label(it)) }
+    }
+
+    /** 拉取成功后落盘。空列表视为"清空"，不写脏数据。 */
+    fun saveModels(models: List<QyraModelOption>) {
+        val ids = models.map { it.id }.filter { it.isNotBlank() }
+        prefs.edit().putString(KEY_MODELS, ids.joinToString(",")).apply()
+        QyraModels.install(models)
+    }
+
     private companion object {
         const val PREFS = "qyra_config"
 
@@ -139,5 +165,6 @@ class QyraConfigStore(context: Context) {
         const val KEY_API_KEY = "api_key"
         const val KEY_BASE_URL = "base_url"
         const val KEY_THEME_MODE = "theme_mode"
+        const val KEY_MODELS = "models"
     }
 }

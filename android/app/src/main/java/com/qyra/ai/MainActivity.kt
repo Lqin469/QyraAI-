@@ -28,6 +28,9 @@ import com.qyra.ai.ui.QyraRoot
 import com.qyra.ai.ui.QyraTab
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.QyraConfigStore
+import com.qyra.ai.ui.config.QyraModels
+import com.qyra.ai.ui.config.QyraSkill
+import com.qyra.ai.ui.config.QyraSkillStore
 import com.qyra.ai.ui.theme.QyraTheme
 import com.qyra.ai.ui.theme.QyraTokens
 import io.flutter.embedding.android.ExclusiveAppComponent
@@ -53,6 +56,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var engine: FlutterEngine
     private lateinit var hostChannel: MethodChannel
     private lateinit var configStore: QyraConfigStore
+    private lateinit var skillStore: QyraSkillStore
 
     /**
      * 外观通道（宿主 → Dart）。
@@ -78,10 +82,16 @@ class MainActivity : ComponentActivity() {
      */
     private val tabState = mutableStateOf(QyraTab.Chat)
     private val panelState = mutableStateOf<QyraPanel?>(null)
-    private val modeState = mutableStateOf(QyraMode.DeepSeek)
+    private val modeState = mutableStateOf(QyraMode.AiQyll)
 
     /** 已保存的配置（模型 / 采样参数 / 密钥）。启动时从本机读回，面板保存后回写。 */
     private val configState = mutableStateOf(QyraConfig())
+
+    /**
+     * 技能库（2.8）。放 Activity 字段而不是 Composable 里 remember：
+     * 它要落盘、要在设置页关掉再打开之后仍然是同一份，而 remember 跟着组合走。
+     */
+    private val skillsState = mutableStateOf<List<QyraSkill>>(emptyList())
 
     /** attachToActivity 需要的最小宿主实现：把本 Activity 交出去，卸载时不做额外动作。 */
     private val engineHost = object : ExclusiveAppComponent<Activity> {
@@ -175,6 +185,8 @@ class MainActivity : ComponentActivity() {
         // 先读本机配置：模式要跟上次一致，否则每次冷启动都会看到一次"错色"再过场。
         configStore = QyraConfigStore(this)
         configState.value = configStore.load()
+        skillStore = QyraSkillStore(this)
+        skillsState.value = skillStore.load()
         modeState.value = configState.value.mode
         themeModeState.intValue = configStore.loadThemeMode()
 
@@ -297,6 +309,27 @@ class MainActivity : ComponentActivity() {
                             hostChannel.invokeMethod("mode", saved.mode.id)
                         }
                         hostChannel.invokeMethod("config", saved.toMap())
+                    },
+                    skills = skillsState.value,
+                    onSkillsSave = { next ->
+                        skillsState.value = next
+                        skillStore.save(next)
+                    },
+                    onModelsSave = { models ->
+                        // 顺序有讲究：先落盘（saveModels 内部会 install 到 QyraModels），
+                        // 再用**新的**表校正配置里的模型 id —— 反过来的话，normalize 会拿
+                        // 旧的表去校验，刚拉回来的模型反而被判成脏数据。
+                        configStore.saveModels(models)
+                        val fixed = configState.value.copy(
+                            model = QyraModels.normalize(configState.value.model),
+                        )
+                        if (fixed.model != configState.value.model) {
+                            configState.value = fixed
+                            configStore.save(fixed)
+                            // 模型换了必须立刻推给 Dart：否则这一轮对话还在用旧模型名请求，
+                            // 而接口那边会直接 400。
+                            hostChannel.invokeMethod("config", fixed.toMap())
+                        }
                     },
                 )
             }

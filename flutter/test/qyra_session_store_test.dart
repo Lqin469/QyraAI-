@@ -143,4 +143,115 @@ void main() {
     expect(loaded.items.single.updatedAt, 1723456789000);
     expect(loaded.items.single.messages.map((m) => m.text).toList(), ['第一句', '回复']);
   });
+
+  // ── 2.8：重命名 / 置顶 / 正文摘要 ────────────────────────────────────────
+  //
+  // 这三项都是"用户改的"和"自动算的"混在一起，最容易出的 bug 是
+  // 「改完下一次落盘又变回去」。所以既要测字段本身，也要测它们能过一遍落盘。
+
+  test('displayTitle：重命名过就用自定义名，没重命名用自动标题', () {
+    final plain = QyraSessionEntry(
+      id: 'a',
+      title: '自动标题',
+      updatedAt: 1,
+      messages: const [],
+    );
+    expect(plain.displayTitle, '自动标题');
+
+    final renamed = plain.copyWith(customTitle: '  我起的名字  ');
+    // trim 过再比：存的可能是带空白的串，界面上不该出现前后空格。
+    expect(renamed.displayTitle, '我起的名字');
+    // 自动标题不能被覆盖：它还要留着给"改回自动"用。
+    expect(renamed.title, '自动标题');
+  });
+
+  test('displayTitle：空白自定义名视为没重命名', () {
+    final entry = QyraSessionEntry(
+      id: 'a',
+      title: '自动标题',
+      updatedAt: 1,
+      messages: const [],
+      customTitle: '   ',
+    );
+    expect(entry.displayTitle, '自动标题');
+  });
+
+  test('copyWith 能用 clearCustomTitle 回到自动标题', () {
+    final entry = QyraSessionEntry(
+      id: 'a',
+      title: '自动标题',
+      updatedAt: 1,
+      messages: const [],
+    )
+        .copyWith(customTitle: '手动')
+        .copyWith(clearCustomTitle: true);
+    expect(entry.customTitle, isNull);
+    expect(entry.displayTitle, '自动标题');
+  });
+
+  test('excerpt 取最后一条用户消息，压空白并截到 80 个 rune', () {
+    final entry = QyraSessionEntry(
+      id: 'a',
+      title: 't',
+      updatedAt: 1,
+      messages: [
+        _user('很早之前的问题'),
+        _bot('很长的回复'),
+        _user('  最新  那个\n问题  '),
+      ],
+    );
+    // 助手回复不参与：它往往以代码块结尾，拿它当摘要等于一行 ```
+    expect(entry.excerpt, '最新 那个 问题');
+
+    final long = '字' * 100;
+    final clipped = QyraSessionEntry(
+      id: 'b',
+      title: 't',
+      updatedAt: 1,
+      messages: [_user(long)],
+    ).excerpt;
+    expect(clipped.runes.length, 81); // 80 + 「…」
+    expect(clipped.endsWith('…'), isTrue);
+  });
+
+  test('excerpt 没有用户消息时是空串', () {
+    final entry = QyraSessionEntry(
+      id: 'a',
+      title: 't',
+      updatedAt: 1,
+      messages: [_bot('只有我在说')],
+    );
+    expect(entry.excerpt, '');
+  });
+
+  test('pinned 与 customTitle 能过一遍落盘', () async {
+    final bundle = QyraSessionBundle(
+      activeId: 'p',
+      items: [
+        QyraSessionEntry(
+          id: 'p',
+          title: '自动名',
+          updatedAt: 5,
+          messages: [_user('钉住我')],
+          pinned: true,
+          customTitle: '重要',
+        ),
+      ],
+    );
+    await QyraSessionStore.save(bundle);
+    final loaded = await QyraSessionStore.load();
+    expect(loaded.items.single.pinned, isTrue);
+    expect(loaded.items.single.customTitle, '重要');
+    expect(loaded.items.single.displayTitle, '重要');
+  });
+
+  test('老数据缺 pinned / customTitle 时按"没置顶、没重命名"读，不丢条目', () {
+    const raw = '{"activeId":"s1","items":['
+        '{"id":"s1","title":"老会话","updatedAt":10,"messages":[{"fromUser":true,"text":"hi"}]}'
+        ']}';
+    final bundle = QyraSessionStore.decode(raw);
+    expect(bundle.items.single.pinned, isFalse);
+    expect(bundle.items.single.customTitle, isNull);
+    expect(bundle.items.single.displayTitle, '老会话');
+  });
 }

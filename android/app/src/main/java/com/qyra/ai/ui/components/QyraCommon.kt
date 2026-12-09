@@ -5,7 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +34,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
@@ -151,7 +154,7 @@ fun QyraPageHeader(
 }
 
 /**
- * 状态标签：一个点 + 一句事实。"未接管"必须是黄点，不许装成绿点。
+ * 状态标签：一个点 + 一句事实。不能用的链路配黄点，能用的配绿点。
  *
  * 颜色默认走 [qyraStatusColor]：浅色主题下 `Warn` 在白底只有 1.9:1（等于没画），
  * 会自动换成深金 [QyraTokens.WarnOnLight]。调用方（工作台 / 终端 / 会话 / 参数面板）
@@ -371,8 +374,14 @@ fun QyraDeleteSessionDialog(
  * 一排看下来像"每张颜色都不一样"；而紫 #7A5CFF 半透明描边压在深底上只有 2:1 出头，
  * 抗锯齿一糊就跌破 3:1，所以描边给满色。
  *
- * 语义用 selectable(RadioButton) 而不是 clickable：这是一组"选中其中一条"，
- * 不是换页（Role.Tab）也不是纯动作（Role.Button）；RadioButton 读屏会带"已选中"。
+ * 2.8 两处结构变化：
+ * · **行尾的 × 删掉了**，改为 [onLongPress] 打开动作面板 —— 理由见 [QyraSessionActionSheet]；
+ * · 多了一个 [pinned] 图钉与 [query] 高亮。高亮只用"加粗 + 模式色"，
+ *   不铺底色：整行底色一变，选中态（实底 + 描边）就分不出来了。
+ *
+ * 语义仍是一组单选（Role.RadioButton + selected）：这是"选中其中一条"，不是换页。
+ * 用 combinedClickable 而不是 selectable 是为了接长按 —— selectable 没有长按槽位，
+ * 而这两个手势必须共用同一个 pointerInput，拆成两层必然互相抢事件。
  */
 @Composable
 fun QyraSessionRow(
@@ -382,20 +391,26 @@ fun QyraSessionRow(
     selected: Boolean,
     mode: QyraMode,
     onOpen: () -> Unit,
-    onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 长按：打开动作面板。null = 这一处不支持长按（例如多选态里由 tick 接管）。 */
+    onLongPress: (() -> Unit)? = null,
     /**
      * 固定行高。抽屉是 48 的通栏列表（高度必须统一，否则滚动时行会跳）；
      * 会话页给 null，按内距自然撑开 —— 那里是卡片，高度跟着字号走更稳。
      */
     height: Dp? = null,
+    pinned: Boolean = false,
+    /** 搜索关键词：标题里命中的那一段加粗染色。空串 = 不高亮。 */
+    query: String = "",
+    /** 行尾自定义内容（多选态放勾选圈）。传了就不再画图钉以外的任何东西。 */
+    trailing: @Composable (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(QyraTokens.RadiusSm)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            // 高度放在 selectable 之前：热区必须覆盖整行，不能只包住文字。
+            // 高度放在手势之前：热区必须覆盖整行，不能只包住文字。
             .then(if (height != null) Modifier.height(height) else Modifier)
             .clip(shape)
             .background(if (selected) scheme.surface else Color.Transparent, shape)
@@ -404,17 +419,19 @@ fun QyraSessionRow(
                 color = if (selected) mode.colors.last() else sessionCardHairline(),
                 shape = shape,
             )
-            .selectable(
-                selected = selected,
+            .combinedClickable(
                 role = Role.RadioButton,
-                // selectable 没有 onClickLabel 槽位：动作名由标题原文承担，
-                // 读屏念出来是"<标题>，<时间 · N 条>，单选按钮，已选中/未选中"。
                 onClick = onOpen,
+                // 长按的动作名带上标题：读屏在列表里连听 30 个"更多操作"时，
+                // 只有标题能区分按的是哪一条。
+                onLongClickLabel = "更多操作：$title",
+                onLongClick = onLongPress,
             )
+            .semantics { this.selected = selected }
             .padding(
                 start = QyraTokens.GapMd,
                 // 固定行高（抽屉 48）时不能再加纵向内距：48 - 18 只剩 30，
-                // 两行字要被切、44dp 的删除热区还会被压成 30dp。
+                // 两行字要被切、行尾的热区还会被压成 30dp。
                 top = if (height == null) 9.dp else 0.dp,
                 end = QyraTokens.GapXs,
                 bottom = if (height == null) 9.dp else 0.dp,
@@ -430,14 +447,27 @@ fun QyraSessionRow(
         )
         Spacer(Modifier.width(QyraTokens.GapSm))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                fontSize = 13.5.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = scheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (pinned) {
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        // 图钉是状态不是动作：读屏已经在副标题里听得到分组，
+                        // 这里不重复念，只留给视觉。
+                        contentDescription = null,
+                        modifier = Modifier.size(11.dp),
+                        tint = mode.colors.last(),
+                    )
+                    Spacer(Modifier.width(3.dp))
+                }
+                Text(
+                    text = highlightMatch(title, query, mode.colors.last()),
+                    fontSize = 13.5.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = scheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Text(
                 text = subtitle,
                 fontFamily = MonoFont,
@@ -447,27 +477,30 @@ fun QyraSessionRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        // 删除键：视觉 20dp、命中盒 44dp（>= 最小触控尺寸），而且必须自成一颗按钮 ——
-        // 嵌在 selectable 里的独立 clickable 会先吃掉点击，不会把事件冒泡给整行的 onOpen
-        // （整行没有被 pointerInput 包住，也不存在自造的手势冲突）。
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel = "删除会话",
-                    onClick = onDelete,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                // 动作名带上标题：读屏在列表里连听 30 个"删除会话"时，只有标题能区分删的是哪条。
-                contentDescription = "删除会话：$title",
-                modifier = Modifier.size(20.dp),
-                tint = scheme.onSurfaceVariant,
-            )
+        if (trailing != null) {
+            // 多选态：不再画任何"行尾动作"，勾选圈是唯一可点的目标。
+            trailing()
         }
+    }
+}
+
+/**
+ * 把标题里命中 [query] 的片段染成模式色并加粗。
+ *
+ * 只改字色与字重、不改字号：一行 13.5sp 里塞两种字号会让基线跳动，
+ * 看起来像排版出错。问空串或没命中时原样返回 —— 用 AnnotatedString 走一遍空高亮
+ * 在长列表里是纯浪费。
+ */
+private fun highlightMatch(text: String, query: String, accent: Color): AnnotatedString {
+    val q = query.trim()
+    if (q.isEmpty()) return AnnotatedString(text)
+    val index = text.indexOf(q, ignoreCase = true)
+    if (index < 0) return AnnotatedString(text)
+    return buildAnnotatedString {
+        append(text.substring(0, index))
+        withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) {
+            append(text.substring(index, index + q.length))
+        }
+        append(text.substring(index + q.length))
     }
 }

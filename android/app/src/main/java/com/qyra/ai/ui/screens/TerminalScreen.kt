@@ -235,7 +235,7 @@ fun TerminalScreen(mode: QyraMode, terminal: QyraTerminal) {
         // 免得用户以为 `apk add` 失败是 bug。终端不可用时换成引擎给的失败原因。
         Text(
             text = if (snapshot.ready) {
-                "命令用 App 自己的权限跑，能碰到的文件就是 App 私有目录；容器化与远程执行属于 AiQyll，尚未接管。"
+                "命令用 App 自己的权限执行，可读写 App 私有目录。"
             } else {
                 snapshot.unavailableReason ?: "本机 shell 不可用"
             },

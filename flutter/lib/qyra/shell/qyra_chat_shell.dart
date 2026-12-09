@@ -4,13 +4,15 @@
 // 容器内自上而下是：模式段控 + 后端状态、输入框 + 发送键、四个功能入口。
 // 工作台 / 终端 / 设置不再是平行 Tab，而是从容器内的入口打开的覆盖页（由宿主承载）。
 //
-// 双模式（本轮新增）：
-//   · 内置 DeepSeek —— 不依赖任何容器，直接走内置引擎对话；
-//   · AiQyll       —— 交给容器 / 终端 / 远程主机执行。
+// 双模式：
+//   · 内置 DeepSeek —— 走内置引擎对话；
+//   · AiQyll       —— 同一套引擎，另外多一条本机终端与执行（终端在原生页）。
+// 2.8 起两者**共用同一把密钥与同一个模型**，差别只在"要不要动手"。
 // 两种模式共用同一套版式与组件，只在**强调色、状态文案、空状态预设**三处体现差异，
 // 保证「统一视觉 + 模式可辨」。
 //
-// 状态一律如实：两条链路都还没接后端，所以状态胶囊写「未接入 / 未接管」，不装绿灯。
+// 状态一律如实：内置引擎是真接口（真 SSE、真错误码），本机终端是真 shell，
+// 所以状态写「已接入 / 就绪」；没做的事（Alpine 容器、远程 SSH）不再写进界面文案。
 //
 // 多模态输入（本轮新增）：
 //   · 输入框左侧「+」玻璃按钮 → 向上弹出毛玻璃菜单（相册多选 / 拍照 / 选文件）；
@@ -94,19 +96,20 @@ enum QyraMode {
     // 2.5 起内置引擎就是真接口了（SSE 流式、真实错误码），宿主顶栏也写着
     // 「已接入」。这里继续挂「未接入」会让同一屏上出现两种说法。
     status: '已接入',
-    statusDetail: '内置引擎走真实接口，需在「模型与参数」填 API Key',
+    statusDetail: '内置引擎走真实接口，需在「设置 → 连接与密钥」填 API Key',
   ),
 
-  /// AiQyll：沿用 AiCode 的容器 / 终端 / 远程主机链路。
+  /// AiQyll：多了本机终端与执行，模型链路与 DeepSeek 共用同一套。
   aiQyll(
     id: 'aiqyll',
     label: 'AiQyll',
     shortLabel: 'AiQyll',
-    caption: '容器 / 终端 / 远程执行',
-    // 2.7 起终端页接了真实本机 shell：三件执行链路里接管了第一件。
-    // 继续写「未接管」是漏报，写「已接入」是谎报，所以是「部分接管」。
-    status: '部分接管',
-    statusDetail: '本机终端已接管；容器与远程主机未接',
+    // 2.8：删掉「容器 / 远程执行」这两个词 —— 它们描述的是一台还没跑的 Alpine
+    // 与还没接的 SSH。caption 是空态里最显眼的一行，写没做的事等于骗人。
+    caption: '本机终端 · 文件操作',
+    // 默认模式。它的定位是"动手执行"，状态只描述现在能干什么。
+    status: '就绪',
+    statusDetail: '本机终端与文件操作',
   );
 
   const QyraMode({
@@ -139,8 +142,8 @@ enum QyraMode {
             (Icons.checklist_rounded, '写一份实施方案', '拆成可验证的步骤，标注风险与回退'),
           ],
         QyraMode.aiQyll => const [
-            (Icons.terminal_rounded, '在容器里跑一次构建', 'Alpine 容器内构建当前项目，报错定位到根因'),
-            (Icons.hub_rounded, '接管一台远程主机', 'SSH 连上远端项目，手机只做终端与对话'),
+            (Icons.terminal_rounded, '看看工作目录里有什么', 'ls / df / id 一条命令看清环境'),
+            (Icons.folder_open_rounded, '读一遍项目文件', 'cat 与 grep 直接看源码和日志'),
             (Icons.difference_rounded, '审一遍最近的改动', '读 git diff，指出风险并给最小修复'),
           ],
       };
@@ -231,6 +234,11 @@ class QyraHost {
     void Function(String id)? onOpenSession,
     void Function()? onNewSession,
     void Function(String id)? onDeleteSession,
+    void Function(String id, String title)? onRenameSession,
+    void Function(String id, bool pinned)? onSetPinned,
+    void Function(List<String> ids)? onDeleteSessions,
+    /// 2.8：宿主「技能」页把一段提示词送进输入框。
+    void Function(String text)? onInsertText,
   }) {
     _channel.setMethodCallHandler((call) async {
       switch (call.method) {
@@ -239,7 +247,7 @@ class QyraHost {
           if (id is String && onMode != null) {
             onMode(QyraMode.values.firstWhere(
               (m) => m.id == id,
-              orElse: () => QyraMode.deepSeek,
+              orElse: () => QyraMode.aiQyll,
             ));
           }
         case 'config':
@@ -274,6 +282,40 @@ class QyraHost {
         case 'deleteSession':
           final id = call.arguments;
           if (id is String && id.isNotEmpty) onDeleteSession?.call(id);
+        // 2.8：重命名。arguments 是 `{id, title}` —— 两个值，裸 String 传不了。
+        case 'renameSession':
+          final map = _asStringMap(call.arguments);
+          if (map != null) {
+            final id = map['id'];
+            final title = map['title'];
+            if (id is String && id.isNotEmpty && title is String) {
+              onRenameSession?.call(id, title);
+            }
+          }
+        // 2.8：置顶。arguments 是 `{id, pinned}`。
+        case 'setSessionPinned':
+          final map = _asStringMap(call.arguments);
+          if (map != null) {
+            final id = map['id'];
+            if (id is String && id.isNotEmpty) {
+              onSetPinned?.call(id, map['pinned'] == true);
+            }
+          }
+        // 2.8：批量删除。arguments 是 id 数组。
+        case 'deleteSessions':
+          final raw = call.arguments;
+          if (raw is List) {
+            final ids = <String>[
+              for (final entry in raw)
+                if (entry is String && entry.isNotEmpty) entry,
+            ];
+            // 空数组不往下传：一次"什么都没删"的调用会让宿主以为批量成功了。
+            if (ids.isNotEmpty) onDeleteSessions?.call(ids);
+          }
+        // 2.8：技能包 → 输入框。arguments 是提示词正文（裸 String）。
+        case 'insertText':
+          final text = call.arguments;
+          if (text is String && text.isNotEmpty) onInsertText?.call(text);
         default:
           break;
       }
@@ -295,7 +337,7 @@ class QyraHost {
     try {
       final id = await _channel.invokeMethod<String>('getMode');
       if (id == null) return null;
-      return QyraMode.values.firstWhere((m) => m.id == id, orElse: () => QyraMode.deepSeek);
+      return QyraMode.values.firstWhere((m) => m.id == id, orElse: () => QyraMode.aiQyll);
     } on MissingPluginException {
       return null;
     } on PlatformException {
@@ -548,6 +590,7 @@ class QyraChatShell extends StatefulWidget {
     this.picker = const QyraAttachmentPicker(),
     this.initialDraft = '',
     this.saveDraft = QyraDraftStore.save,
+    this.initialMode = QyraMode.aiQyll,
   });
 
   final QyraHost host;
@@ -562,6 +605,10 @@ class QyraChatShell extends StatefulWidget {
   /// 草稿落盘函数。抽成函数而不是直接调静态方法，是为了单测能塞一个内存实现，
   /// 不必去 mock 平台通道（SharedPreferences 在 flutter_test 里没有宿主）。
   final Future<void> Function(String text) saveDraft;
+
+  /// 首帧的模式。默认 AiQyll；测试用它把页面钉在某个模式上，
+  /// 免得以后调默认值把一堆断言全打翻。
+  final QyraMode initialMode;
 
   @override
   State<QyraChatShell> createState() => _QyraChatShellState();
@@ -589,7 +636,7 @@ class _QyraChatShellState extends State<QyraChatShell>
 
   var _nextId = 0;
   var _pending = false;
-  var _mode = QyraMode.deepSeek;
+  late var _mode = widget.initialMode;
 
   /// 宿主当前的模型名。空串表示还没拿到（或宿主没配）；此时胶囊的读屏标签
   /// 只读「模式 + 状态 + 模型与参数」，不编一个模型名出来。
@@ -752,6 +799,11 @@ class _QyraChatShellState extends State<QyraChatShell>
       onOpenSession: _openSession,
       onNewSession: _newSession,
       onDeleteSession: _deleteSession,
+      // 2.8：宿主的长按动作面板新增三条。
+      onRenameSession: _renameSession,
+      onSetPinned: _setPinned,
+      onDeleteSessions: _deleteSessions,
+      onInsertText: _insertText,
     );
     // 先恢复历史会话，再谈别的：它只碰 `_messages` 与 `_mode`，不与上面几条推送
     // 争同一份状态（极端时序下 `_messages` 已非空就整段放弃，见 _loadSessions）。
@@ -1352,17 +1404,30 @@ class _QyraChatShellState extends State<QyraChatShell>
   Future<void> _commitSessions() async {
     if (!_sessionsReady) return;
     final stored = _storedMessages();
+    // 2.8：置顶与重命名是**用户的决定**，不能被"落盘"这件事抹掉。
+    // 旧实现每次都用新构造的 entry 整个替换，于是用户重命名完、下一句话一落盘，
+    // 名字又变回自动摘要 —— 这种"改了又自己变回去"的 bug 最难被当成 bug 报上来。
+    final existing = _entryOf(_activeId);
     final entry = QyraSessionEntry(
       id: _activeId,
       title: QyraSessionStore.titleFor(stored),
       updatedAt: DateTime.now().millisecondsSinceEpoch,
       messages: stored,
       modeId: _mode.id,
+      pinned: existing?.pinned ?? false,
+      customTitle: existing?.customTitle,
     );
     // 用「替换同 id + 重排」而不是 push：活动条目每落一次盘都是一次更新，
     // 重复 append 会让同一个会话在抽屉里出现好几行。
+    //
+    // 排序：**置顶优先，其次 updatedAt 倒序**。置顶项也参与 updatedAt 排序的话，
+    // 一个一周前置顶的会话会被今天聊过十次的新会话挤到后面，"置顶"就名存实亡。
+    // 顺带一个副作用是好的：截断到 maxSessions 时被丢掉的永远是最旧的非置顶项。
     final merged = [entry, ..._sessions.where((item) => item.id != entry.id)]
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      ..sort((a, b) {
+        if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAt.compareTo(a.updatedAt);
+      });
     _sessions = merged;
     if (_sessions.length > QyraSessionStore.maxSessions) {
       _sessions = _sessions.sublist(0, QyraSessionStore.maxSessions);
@@ -1370,7 +1435,14 @@ class _QyraChatShellState extends State<QyraChatShell>
 
     // 空会话不写盘：每次点「新对话」都会留一条 `新对话`，攒几天抽屉里全是垃圾。
     // 但内存与推送里都保留它 —— 用户点了新对话，列表必须立刻有反应。
-    final writable = [for (final item in _sessions) if (item.messages.isNotEmpty) item];
+    //
+    // 2.8 例外：**重命名过或置顶过的空会话要写**。用户手动起了名字/钉上去，
+    // 就说明这条会话对他是"东西"了；不写的话重启后它会变回一条匿名的新对话，
+    // 现场表现就是"改名白改了"（这条在 emu 上实测复现过）。
+    final writable = [
+      for (final item in _sessions)
+        if (item.messages.isNotEmpty || item.customTitle != null || item.pinned) item,
+    ];
     await QyraSessionStore.save(QyraSessionBundle(items: writable, activeId: _activeId));
     _pushSessions();
   }
@@ -1385,10 +1457,16 @@ class _QyraChatShellState extends State<QyraChatShell>
           for (final entry in _sessions)
             <String, Object?>{
               'id': entry.id,
-              'title': entry.title,
+              // 2.8 起推的是 displayTitle：用户重命名过之后，抽屉与会话页
+              // 必须显示他起的名字，而不是自动摘要出来的那句首问。
+              'title': entry.displayTitle,
               'updatedAt': entry.updatedAt,
               'count': entry.messages.length,
               'modeId': entry.modeId ?? QyraMode.deepSeek.id,
+              // 置顶与正文摘要（2.8）：宿主靠 pinned 分组、靠 excerpt 做内容搜索。
+              // 摘要不落盘，每次推送时现算 —— 它是 messages 的派生物。
+              'pinned': entry.pinned,
+              'excerpt': entry.excerpt,
             },
         ],
         activeId: _activeId,
@@ -1534,6 +1612,121 @@ class _QyraChatShellState extends State<QyraChatShell>
     return '$stamp-${_sessionSeq++}';
   }
 
+  /// 按 id 找一条会话。找不到返回 null。
+  ///
+  /// 不用 `firstOrNull`：它来自 package:collection 的扩展，本文件没有这层依赖。
+  QyraSessionEntry? _entryOf(String id) {
+    for (final entry in _sessions) {
+      if (entry.id == id) return entry;
+    }
+    return null;
+  }
+
+  /// 把宿主「技能」页送来的一段提示词拼进输入框（2.8）。
+  ///
+  /// **追加而不是覆盖**：用户往往已经打了一半（"帮我看看这段"），点技能是为了补上
+  /// 更具体的要求；覆盖掉等于把他刚敲的字扔了。两段之间空一行，
+  /// 让"自己写的"和"模板带的"在输入框里看得出分界。
+  void _insertText(String text) {
+    if (!mounted || text.trim().isEmpty) return;
+    final current = _composer.text.trimRight();
+    final next = current.isEmpty ? text : '$current\n\n$text';
+    _composer.text = next;
+    // 光标落到末尾，否则插进去之后用户要自己再点一下才能接着打字。
+    _composer.selection = TextSelection.collapsed(offset: next.length);
+    _composerFocus.requestFocus();
+    _refreshHasContent();
+  }
+
+  /// 重命名（2.8）。只改 `customTitle`，不动自动标题。
+  ///
+  /// 落盘要 immediate：重命名是"改完就关"的动作，拖进 600ms 防抖窗口里
+  /// 用户按返回键或切走，名字就白改了。
+  void _renameSession(String id, String title) {
+    if (!mounted || id.isEmpty) return;
+    final trimmed = title.trim();
+    if (trimmed.isEmpty) return;
+    setState(() {
+      _sessions = [
+        for (final entry in _sessions)
+          if (entry.id == id) entry.copyWith(customTitle: trimmed) else entry,
+      ];
+    });
+    _persistSessions(immediate: true);
+  }
+
+  /// 置顶 / 取消置顶（2.8）。
+  ///
+  /// 只推不落盘是不够的：换台设备/重启后置顶会消失。所以同样走 immediate 落盘。
+  void _setPinned(String id, bool pinned) {
+    if (!mounted || id.isEmpty) return;
+    setState(() {
+      _sessions = [
+        for (final entry in _sessions)
+          if (entry.id == id) entry.copyWith(pinned: pinned) else entry,
+      ];
+      // 置顶要和落盘时的排序一致：只改字段不重排，界面上的顺序会等到下一次
+      // 落盘才变，用户点完"置顶"看不到任何反应。
+      _sessions = ([..._sessions]..sort((a, b) {
+          if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+          return b.updatedAt.compareTo(a.updatedAt);
+        }));
+    });
+    _persistSessions(immediate: true);
+  }
+
+  /// 批量删除（2.8）。与单条删除同一套"活动会话被删后往哪落"的规则。
+  ///
+  /// 一次调用删多条，而不是循环调 _deleteSession：循环会在第一条就把
+  /// `_activeId` 改成别的会话，后面的 id 可能已经被"自动新建的空会话"顶掉，
+  /// 结果是"删了 3 条，实际只删了 1 条"。
+  void _deleteSessions(List<String> ids) {
+    if (!mounted || ids.isEmpty) return;
+    final doomed = ids.toSet();
+    final removingActive = doomed.contains(_activeId);
+    if (removingActive) {
+      _replyTimer?.cancel();
+      _replyTimer = null;
+      _cancelReplyStream();
+      _sessionTimer?.cancel();
+      _sessionTimer = null;
+    }
+
+    final remaining = [
+      for (final entry in _sessions)
+        if (!doomed.contains(entry.id)) entry,
+    ];
+
+    setState(() {
+      if (!removingActive) {
+        _sessions = remaining;
+        return;
+      }
+      if (remaining.isEmpty) {
+        final nextId = _newSessionId();
+        _sessions = [
+          QyraSessionEntry(
+            id: nextId,
+            title: QyraSessionStore.titleFor(const []),
+            updatedAt: DateTime.now().millisecondsSinceEpoch,
+            messages: const <QyraStoredMessage>[],
+            modeId: _mode.id,
+          ),
+        ];
+        _activeId = nextId;
+        _messages.clear();
+      } else {
+        _sessions = remaining;
+        _activeId = remaining.first.id;
+        _messages
+          ..clear()
+          ..addAll(remaining.first.messages.map(_messageFromStored));
+      }
+      _pending = false;
+    });
+    _persistSessions(immediate: true);
+  }
+
   List<QyraStoredMessage> _storedMessages() => [
         for (final message in _messages)
           QyraStoredMessage(
@@ -1591,10 +1784,11 @@ class _QyraChatShellState extends State<QyraChatShell>
       _pending = true;
       // 真链路先占一条空的助手消息：流每来一段就换它的正文，
       // 而不是等全部收完再"啪"地出现一整段。
-      if (mode == QyraMode.deepSeek) {
-        _messages.add(QyraMessage(id: _nextId++, fromUser: false, text: '', mode: mode));
-        _streamingIndex = _messages.length - 1;
-      }
+      //
+      // 2.8：**两种模式都走这条**。AiQyll 与 DeepSeek 共用同一套模型与密钥，
+      // 差别只在 AiQyll 额外提供本机终端与执行（那是原生页，与本页无关）。
+      _messages.add(QyraMessage(id: _nextId++, fromUser: false, text: '', mode: mode));
+      _streamingIndex = _messages.length - 1;
       // 附件发完即弃：本轮没有上传链路，留着只会让人以为「已经传上去了」。
       _attachments.clear();
       _hasContent = false;
@@ -1609,34 +1803,7 @@ class _QyraChatShellState extends State<QyraChatShell>
     // （宿主关覆盖页 / 进程被杀）时，没有这一行就等于整句提问丢了。
     _persistSessions();
 
-    if (mode == QyraMode.deepSeek) {
-      _startStream(history, label, count);
-      return;
-    }
-    // AiQyll 仍然没有执行后端：如实回一条"未接管"，不假装在跑。
-    _replyTimer?.cancel();
-    _replyTimer = Timer(AppMotion.slow, () {
-      if (!mounted) return;
-      final tail = count == 0 ? '' : '\n已附带 $count 个附件（本轮仅界面预览，未上传）。';
-      setState(() {
-        _messages.add(
-          QyraMessage(
-            id: _nextId++,
-            fromUser: false,
-            // 2.7 起本机终端已接管，回执要指向真正能用的那一处，
-            // 否则用户读完还是不知道手机上现在到底能干什么。
-            text: 'AiQyll 还没有对话后端，这条是界面回执，不是模型回答。\n'
-                '本机终端已经接管（「终端」页可直接跑 ls / cat / grep 这类命令）；'
-                'Alpine 容器与远程主机仍未接入。' + tail,
-            mode: mode,
-          ),
-        );
-        _pending = false;
-      });
-      _scrollToEnd();
-      // 演示回执也要进历史：否则切回来只剩用户那句，看着像回复被吃了。
-      _persistSessions();
-    });
+    _startStream(history, label, count);
   }
 
   /// 起一条真实的流式请求。
@@ -2638,8 +2805,13 @@ class _StatusPill extends StatelessWidget {
   /// 视觉下沿与下方元素的间距。
   static const double bottomGap = 6;
 
-  /// 状态点。Warn，不是绿：见类注释。
+  /// 未就绪时的状态点（Warn）。就绪时的绿点见 [_StatusPill.build] ——
+  /// 点色必须跟着 status 走，写死一种颜色就会出现「就绪 + 橙色警告点」。
   static const Color dotColor = Color(0xFFF5A524);
+
+  /// 就绪态的点色。深色用亮绿，浅色压深（亮绿在白底只有 1.6:1）。
+  static const Color okDotColor = Color(0xFF3DD68C);
+  static const Color okDotColorOnLight = Color(0xFF0E8A5F);
 
   /// 命中区／视觉体的 Key 值。同 [_ControlDock.dockKeyName]：`_StatusPill`
   /// 是私有类型，单测只能靠 Key 找它。
@@ -2654,8 +2826,12 @@ class _StatusPill extends StatelessWidget {
     // 浅色主题下三样全废（白线白底看不见、橙点 1.9:1）。
     final fill = dark ? Colors.white.withValues(alpha: 0.06) : Colors.black.withValues(alpha: 0.04);
     final line = dark ? Colors.white.withValues(alpha: 0.10) : Colors.black.withValues(alpha: 0.08);
-    // 浅色用深金：Warn 在白底只有 1.9:1，等于"看不见但看起来有"。
-    final dot = dark ? dotColor : const Color(0xFFB26A00);
+    // 点色跟状态走：「就绪 / 已配置」配绿点，其余配金点。
+    // 浅色下两种颜色都要压深：亮绿与亮金在白底都不到 2:1，等于"看不见但看起来有"。
+    final ready = status == '就绪' || status == '已配置';
+    final dot = ready
+        ? (dark ? okDotColor : okDotColorOnLight)
+        : (dark ? dotColor : const Color(0xFFB26A00));
     // 模型名拼进标签的后半段：读屏用户听到的是「DeepSeek · 未配置；当前模型
     // deepseek-chat，模型与参数，双击打开」，视觉上仍然只有 24dp 的三个元素。
     final label = model.isEmpty

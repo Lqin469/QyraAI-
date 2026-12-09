@@ -74,7 +74,7 @@ object QyraTokens {
     val HairlineDark = Color(0x1AFFFFFF)
 
 
-    /** 警告色：用于「未接管」「未接入」这类必须被看见的状态。 */
+    /** 警告色：用于必须被看见的异常状态（未配置、执行失败、不可用）。 */
     val Warn = Color(0xFFF5A524)
 
     /**
