@@ -175,7 +175,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
 
     // 状态胶囊：模式名 + 真实状态 + 去设置的暗示（2.5 起移到容器外、右上）
-    expect(find.text('DeepSeek · 未接入'), findsOneWidget);
+    expect(find.text('DeepSeek · 未配置'), findsOneWidget);
     // 模型名不再占界面的一行，只进读屏标签（见「模型名进胶囊的读屏标签」）
     expect(find.text('模式与设置'), findsNothing);
     // 模式切换已移出主界面：不应再有可点的段控标签
@@ -208,7 +208,7 @@ void main() {
     await tester.pumpWidget(_app(host));
     await tester.pump(const Duration(milliseconds: 400));
 
-    await tester.tap(find.text('DeepSeek · 未接入'));
+    await tester.tap(find.text('DeepSeek · 未配置'));
     await tester.pump(const Duration(milliseconds: 200));
     expect(host.panels, ['config']);
   });
@@ -240,12 +240,12 @@ void main() {
 
     expect(find.byType(QyraChatShell), findsOneWidget);
     expect(find.byType(TextField), findsOneWidget);
-    expect(find.text('DeepSeek · 未接入'), findsOneWidget);
+    expect(find.text('DeepSeek · 未配置'), findsOneWidget);
     // 平板档的容器同样是 54 单行（只是更宽），不存在第二套结构
     expect(tester.getSize(find.byKey(const ValueKey<String>('qyra-composer-dock'))).height, 54);
   });
 
-  testWidgets('发送消息：气泡出现，回执文案区分模式', (tester) async {
+  testWidgets('发送消息：气泡出现，未配密钥时如实报错', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -264,7 +264,7 @@ void main() {
 
     // 演示回执有 480ms 延时（AppMotion.slow），跑完定时器再断言。
     await tester.pump(const Duration(milliseconds: 600));
-    expect(find.textContaining('内置 DeepSeek 引擎尚未接入'), findsOneWidget);
+    expect(find.textContaining('还没有配置 API Key'), findsOneWidget);
 
     // 气泡逐项错开（AppMotion.stagger = 30ms）残留的短定时器。
     await tester.pump(const Duration(milliseconds: 400));
@@ -378,13 +378,13 @@ void main() {
     expect(pill().properties.button, isTrue);
     expect(
       pill().properties.label,
-      'DeepSeek · 未接入；模型与参数，双击打开',
+      'DeepSeek · 未配置；模型与参数，双击打开',
     );
 
     host.pushConfig('deepseek-chat');
     await tester.pump(const Duration(milliseconds: 200));
 
-    expect(pill().properties.label, 'DeepSeek · 未接入；当前模型 deepseek-chat，模型与参数，双击打开');
+    expect(pill().properties.label, 'DeepSeek · 未配置；当前模型 deepseek-chat，模型与参数，双击打开');
     // 视觉上不占位置：界面上找不到这串字（它只活在语义树里）。
     expect(find.text('deepseek-chat'), findsNothing);
     expect(find.textContaining('deepseek-chat'), findsNothing);
@@ -402,7 +402,7 @@ void main() {
     expect(tester.widget<QyraOrbitArt>(find.byType(QyraOrbitArt)).size, 88);
     expect(find.text('直接问，或让它读代码'), findsOneWidget);
     // 副标题少了状态就等于把「未接入」这条坏消息藏起来
-    expect(find.text('内置引擎 · 无需容器 · 未接入'), findsOneWidget);
+    expect(find.text('内置 DeepSeek · 未配置密钥'), findsOneWidget);
   });
 
   // 2.5：空态与预设卡的宽度跟着 400/480 的约束走，不再是无约束全宽。
@@ -417,12 +417,12 @@ void main() {
     await tester.pumpWidget(_app(_FakeHost()));
     await tester.pump(const Duration(milliseconds: 400));
 
-    final card = find
-        .ancestor(of: find.text('读一遍这个仓库'), matching: find.byType(GlassSurface))
-        .first;
+    // 2.5：卡片不再是 GlassSurface，用 Key 定位卡片本体。
+    final card = find.byKey(const ValueKey<String>('qyra-preset-读一遍这个仓库'));
     expect(tester.getSize(card).width, 480);
-    // 预设卡高 54（上下各 11 + 32 的图标块）
-    expect(tester.getSize(card).height, 54);
+    // 预设卡高 58 = 上下各 12 + 图标块 32 + 1dp 描边×2（Container 的
+    // decoration 边框会算进尺寸）。
+    expect(tester.getSize(card).height, 58);
   });
 
   // 2.5：手机档够不到 400 的上限，两侧 16 的滚动内边距才是实际约束。
@@ -434,9 +434,7 @@ void main() {
     await tester.pumpWidget(_app(_FakeHost()));
     await tester.pump(const Duration(milliseconds: 400));
 
-    final card = find
-        .ancestor(of: find.text('读一遍这个仓库'), matching: find.byType(GlassSurface))
-        .first;
+    final card = find.byKey(const ValueKey<String>('qyra-preset-读一遍这个仓库'));
     expect(tester.getSize(card).width, 358);
   });
 

@@ -38,16 +38,41 @@ object QyraTokens {
     val DarkBg = Color(0xFF0B0E14)
     val DarkBgAlt = Color(0xFF111726)
 
+    /**
+     * 深色三档表面（2.5 新增，层级只靠亮度差，不靠投影）。
+     *
+     * `#0B0E14` 页底 → `#141A26` 卡片 → `#1B2231` 浮层/抽屉。
+     * 相邻两档亮度比 ≈1.10 / 1.24，肉眼刚好能分出"这一块是浮在上面的"，
+     * 又不会像浅色主题那样靠一条白边硬切。
+     */
+    val SurfaceCard = Color(0xFF141A26)
+    val SurfaceFloat = Color(0xFF1B2231)
+
     /** 浅色底。 */
     val LightBg = Color(0xFFF6F7FB)
 
     val OnDark = Color(0xFFE8ECF6)
-    val OnDarkVariant = Color(0xFF9AA4B8)
+
+    /**
+     * 深色次级文字：`#A8B2C6`，对 `#0B0E14` 约 9.1:1。
+     *
+     * 2.4 用的 `#9AA4B8` 只有 6.9:1，压在雾光上就掉到 4 字头，13sp 的副标题
+     * 正好卡在"看得见但费劲"那条线上 —— 2.5 整体提亮一档。
+     */
+    val OnDarkVariant = Color(0xFFA8B2C6)
+
+    /** 深色三级文字：说明、占位符、等宽小字。约 6.2:1，仍可承载阅读。 */
+    val OnDarkMuted = Color(0xFF8792A8)
+
     val OutlineDark = Color(0xFF2A3145)
 
     val OnLight = Color(0xFF131722)
     val OnLightVariant = Color(0xFF5B6478)
     val OutlineLight = Color(0xFFDFE3EE)
+
+    /** 发丝线（深色）：白 10%。比 2.4 的 8% 再亮一档，卡片边界才立得住。 */
+    val HairlineDark = Color(0x1AFFFFFF)
+
 
     /** 警告色：用于「未接管」「未接入」这类必须被看见的状态。 */
     val Warn = Color(0xFFF5A524)
@@ -73,6 +98,7 @@ object QyraTokens {
     val RadiusXl = 28.dp
 
     /** 间距阶梯（4 的倍数）。 */
+    val GapXxs = 2.dp
     val GapXs = 4.dp
     val GapSm = 8.dp
     val GapMd = 12.dp
@@ -132,13 +158,18 @@ val MonoFont = FontFamily.Monospace
 /**
  * 当前是不是浅色表皮。
  *
- * 判定跟着 `ConfigPanelScreen` 里已有的写法走（`surface.luminance() < 0.5f`），
- * 不再另造一套 `isSystemInDarkTheme()`：用户在设置里可以把主题强制成浅色，
+ * **判据是"底色亮不亮"，不是"暗不暗"**：surface 的亮度 > 0.5 才算浅色。
+ * 2.4.0 这里写反了（`< 0.5f`），深色主题被判成浅色，于是所有走 [pillPanel] 的
+ * 控件（顶栏圆钮、模式分段轨道、抽屉 Tab、搜索框、底部功能卡）都拿到"白 90%"，
+ * 而文字仍是深色主题的浅灰 —— 深色页上出现一排白块 + 1.4:1 的浅灰字，
+ * 这就是 2.5 要修的头号问题。浅色主题则相反：白 6% 叠在白底上等于没画。
+ *
+ * 不另造 `isSystemInDarkTheme()`：用户在设置里可以把主题强制成浅色，
  * 那时系统仍是深色，按系统判断会给出"深色材质 + 浅色页面"的错误组合。
  */
 @Composable
 fun qyraSurfaceIsLight(): Boolean =
-    MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    MaterialTheme.colorScheme.surface.luminance() > 0.5f
 
 /**
  * 状态点色：深色主题给 [QyraTokens.Warn]，浅色主题自动换成 [QyraTokens.WarnOnLight]。
@@ -158,9 +189,10 @@ private val DarkScheme = darkColorScheme(
     onSecondary = Color(0xFF04222A),
     background = QyraTokens.DarkBg,
     onBackground = QyraTokens.OnDark,
-    surface = QyraTokens.DarkBgAlt,
+    // 卡片表面比页底亮一档：面板/卡片的填充都从这两个值推导，改一处全站生效。
+    surface = QyraTokens.SurfaceCard,
     onSurface = QyraTokens.OnDark,
-    surfaceVariant = Color(0xFF171D2C),
+    surfaceVariant = QyraTokens.SurfaceFloat,
     onSurfaceVariant = QyraTokens.OnDarkVariant,
     outline = QyraTokens.OutlineDark,
     outlineVariant = QyraTokens.OutlineDark,

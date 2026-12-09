@@ -2,6 +2,7 @@ package com.qyra.ai
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -14,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -51,6 +53,24 @@ class MainActivity : ComponentActivity() {
     private lateinit var engine: FlutterEngine
     private lateinit var hostChannel: MethodChannel
     private lateinit var configStore: QyraConfigStore
+
+    /**
+     * 外观通道（宿主 → Dart）。
+     *
+     * 2.5 之前设置页的「浅色」只作用于 Compose 外壳：对话页在 Dart 里写死了
+     * `ThemeMode.dark`，于是浅色外壳 + 深色对话区同屏出现。这条通道专门把
+     * 「现在该不该深色」推给 Flutter，冷启动时 Dart 还会反向 `getDark` 对齐一次。
+     */
+    private lateinit var appearanceChannel: MethodChannel
+
+    /**
+     * 外观偏好：0 跟随系统 / 1 强制深 / 2 强制浅。
+     *
+     * 放在 Activity 字段（而不是 Compose 的 remember）里，是因为
+     * ① 要跨配置变更与进程重启保留（落 SharedPreferences）；
+     * ② 通道回调 `getDark` 要在没有 Compose 作用域的地方算出当前值。
+     */
+    private val themeModeState = mutableIntStateOf(1)
 
     /**
      * 导航与模式状态放在 Activity 里，而不是 Compose 内部：
@@ -135,6 +155,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 算出"现在该不该深色"。
+     *
+     * 0 跟随系统时不能问 Compose（`isSystemInDarkTheme()` 只在 composable 里可用），
+     * 直接读资源配置里的 night 位 —— 通道回调发生在 Compose 之外，必须有一份独立算法。
+     */
+    private fun resolveDark(mode: Int = themeModeState.intValue): Boolean = when (mode) {
+        1 -> true
+        2 -> false
+        else -> (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -143,6 +176,7 @@ class MainActivity : ComponentActivity() {
         configStore = QyraConfigStore(this)
         configState.value = configStore.load()
         modeState.value = configState.value.mode
+        themeModeState.intValue = configStore.loadThemeMode()
 
         // 初始状态可由启动参数指定（给自动化截图与后续深链用）：
         //   adb shell am start -n com.qyra.ai/.MainActivity -e mode aiqyll -e tab terminal
@@ -201,13 +235,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // 外观通道：只传"现在该不该深色"。
+        // 不复用 "qyra/host" —— 那边只能有一个 handler，已被对话页的五条推送占满。
+        appearanceChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "qyra/appearance")
+        appearanceChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                // Dart 启动时反向拉一次：通道消息不会缓存，宿主在 Dart 注册 handler
+                // 之前推的那一条会直接丢掉，等它推就永远等不到。
+                "getDark" -> result.success(resolveDark())
+                else -> result.notImplemented()
+            }
+        }
+
         // 拖拽落点：挂在窗口根视图上（理由见 installDropTarget）。
         installDropTarget()
 
         setContent {
-            // 主题模式：跟随系统 / 强制深 / 强制浅。首版先本地状态，后续接 DataStore。
-            // 默认深色：Flutter 对话页是深色优先（玻璃材质在深底上层次最清楚）。
-            var themeMode by rememberSaveable { mutableStateOf(1) }
+            // 主题模式：跟随系统 / 强制深 / 强制浅。状态在 Activity 字段里，
+            // 这里只读不持有 —— 通道回调（getDark）和 Composable 必须看到同一个值。
+            val themeMode = themeModeState.intValue
             val systemDark = isSystemInDarkTheme()
             val dark = when (themeMode) {
                 1 -> true
@@ -221,7 +267,12 @@ class MainActivity : ComponentActivity() {
                     engine = engineRef,
                     dark = dark,
                     themeMode = themeMode,
-                    onThemeModeChange = { themeMode = it },
+                    onThemeModeChange = { next ->
+                        themeModeState.intValue = next
+                        configStore.saveThemeMode(next)
+                        // 把外观推给对话页：只改 Compose 会得到"浅色外壳 + 深色对话区"。
+                        appearanceChannel.invokeMethod("theme", resolveDark(next))
+                    },
                     tab = tabState.value,
                     onTabChange = { tabState.value = it },
                     panel = panelState.value,
@@ -255,6 +306,19 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         engine.lifecycleChannel.appIsResumed()
+    }
+
+    /**
+     * 系统切深浅色时，只有"跟随系统"档需要通知 Dart。
+     *
+     * Compose 那边由 `isSystemInDarkTheme()` 自动重组，Dart 收不到 —— 不推的话
+     * 外壳会变白、对话页仍是深色，正是这次要修的那种分裂。
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::appearanceChannel.isInitialized && themeModeState.intValue == 0) {
+            appearanceChannel.invokeMethod("theme", resolveDark())
+        }
     }
 
     override fun onPause() {

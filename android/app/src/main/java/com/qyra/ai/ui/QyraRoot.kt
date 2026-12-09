@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -100,6 +101,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qyra.ai.ui.components.QyraBrandMark
 import com.qyra.ai.ui.config.QyraConfig
+import com.qyra.ai.ui.config.modelLabel
 import com.qyra.ai.ui.screens.ConfigPanelOverlay
 import com.qyra.ai.ui.screens.SessionsScreen
 import com.qyra.ai.ui.screens.SettingsScreen
@@ -298,7 +300,7 @@ fun QyraRoot(
                     tab = tab,
                     mode = mode,
                     // 侧栏底部的「模型与参数」快捷入口要显示当前模型名，直接透传已保存的配置。
-                    modelName = config.model,
+                    modelName = modelLabel(config.model),
                     onTab = onTabChange,
                     onConfig = { onPanelChange(QyraPanel.Config) },
                     onSettings = { onPanelChange(QyraPanel.Settings) },
@@ -339,7 +341,9 @@ fun QyraRoot(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.48f))
+                        // 抽屉已经是不透明的，遮罩只负责"把页面压下去一层"：
+                        // 0.48 会把页面压成一块死黑，反而看不出抽屉与页面的层次。
+                        .background(Color.Black.copy(alpha = 0.32f))
                         .clickable { drawerOpen = false },
                 )
             }
@@ -351,7 +355,7 @@ fun QyraRoot(
                 Sidebar(
                     tab = tab,
                     mode = mode,
-                    modelName = config.model,
+                    modelName = modelLabel(config.model),
                     onTab = {
                         onTabChange(it)
                         drawerOpen = false
@@ -490,14 +494,27 @@ private fun Modifier.pillPanel(
 /**
  * 发丝线颜色（分隔线、抽屉右缘那道 1dp 都用它）。
  *
- * 深色用白 8%，浅色必须换成 `onSurface@10%` —— 白线画在白底上什么都看不见，
- * 这和 pill 填充分档是同一件事：alpha 材质的颜色方向必须跟着底色翻。
+ * 深色白 10%：2.4 的 8% 在 `#1B2231` 的抽屉面上只剩 1.3:1，等同没画；
+ * 浅色换成 `onSurface@10%` —— 白线画在白底上什么都看不见。
  */
 @Composable
 private fun hairlineColor(): Color = if (qyraSurfaceIsLight()) {
     MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
 } else {
-    Color.White.copy(alpha = 0.08f)
+    QyraTokens.HairlineDark
+}
+
+/**
+ * 三级文字色：占位符、说明、等宽小字。
+ *
+ * 深色 `#8792A8`（6.2:1）/ 浅色 `onSurfaceVariant`。**不再用二级色兼三级**：
+ * 两者同色时，说明文字会和正文抢注意力，一屏里就分不出"哪句必须读"。
+ */
+@Composable
+private fun qyraMutedColor(): Color = if (qyraSurfaceIsLight()) {
+    MaterialTheme.colorScheme.onSurfaceVariant
+} else {
+    QyraTokens.OnDarkMuted
 }
 
 /**
@@ -547,8 +564,15 @@ private fun TopNavBar(
             ) {
                 // 平板侧栏常驻，菜单按钮无事可做 —— 留着就是一颗点了没反应的钮。
                 if (!tablet) {
-                    TopIconButton(Icons.Rounded.Menu, "打开侧边栏", onMenu)
-                    Spacer(Modifier.width(QyraTokens.GapXs))
+                    // 三档层级里最低的一档：只有线性图标，不画容器。
+                    TopIconButton(
+                        icon = Icons.Rounded.Menu,
+                        label = "打开侧边栏",
+                        onClick = onMenu,
+                        iconTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.60f),
+                        bare = true,
+                    )
+                    Spacer(Modifier.width(QyraTokens.GapXxs))
                 }
 
                 // 分段：上限 152，宽屏上恒为 152；只有极窄屏（<300dp）才会被 weight 压到更小。
@@ -571,9 +595,8 @@ private fun TopNavBar(
                     icon = Icons.Rounded.Add,
                     label = "新建会话",
                     onClick = onNewSession,
-                    // 状态色不用 onSurface：这颗钮是"做一件事"，不是"当前在哪"，
-                    // 比菜单钮低半档，也和对话页的动作色一致。
-                    iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    // 三档里唯一实心 accent：新建会话是这一屏的主操作。
+                    filled = mode.colors,
                     // Compose 没有 Flutter 的 hint 槽位，最接近的是 stateDescription：
                     // 读屏念成"新建会话，演示数据，不保存历史，按钮"。
                     hint = "演示数据，不保存历史",
@@ -652,7 +675,10 @@ private fun ModeSegment(
                         .fillMaxHeight()
                         .clip(cellShape)
                         .clickable(
-                            role = Role.Tab,
+                            // 换引擎 ≠ 换页：分段只切换执行链路与配色，页面结构不变。
+                            // 用 Tab 会让读屏承诺"切过去是一页新内容"，预期错配比朗读不稳更伤；
+                            // 单选语义（RadioButton + selected）才是这组控件的真相。
+                            role = Role.RadioButton,
                             // 读屏只在"切换"时说完整句；已选中的那格没有动作，不给假动作名。
                             onClickLabel = if (selected) null else "切换到 ${m.short} 模式",
                             // 点已选中的格不产生任何状态变更：onModeChange 会顺手把整包
@@ -759,6 +785,14 @@ private fun TopIconButton(
     /** 最接近 Flutter `hint` 的口径：读屏在动作名之后补一句说明。 */
     hint: String? = null,
     scaleOnPress: Boolean = false,
+    /**
+     * 传入模式色 = 这一颗是**本屏唯一的主操作**（⊕ 新建会话）：实心渐变 + 同色光晕。
+     * 顶栏三件靠"填充方式"分三级 —— 实心（⊕）/ 容器（分段）/ 纯线性图标（☰），
+     * 不靠字号，字号一改就和分段里的 12sp 打架。
+     */
+    filled: List<Color>? = null,
+    /** 连容器都不画：只留一颗图标（☰）。层级最低，但触控尺寸不变。 */
+    bare: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -787,18 +821,21 @@ private fun TopIconButton(
         contentAlignment = Alignment.Center,
     ) {
         // 视觉层比热区小一圈：34 的圆 + pill 材质，可点范围不改变控件观感尺寸。
-        Box(
-            modifier = Modifier
-                .size(QyraTokens.Ctrl)
-                .scale(scale)
-                .pillPanel(CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
+        val visual = Modifier.size(QyraTokens.Ctrl).scale(scale).then(
+            when {
+                filled != null -> Modifier
+                    .shadow(10.dp, CircleShape, ambientColor = filled.last().copy(alpha = 0.5f), spotColor = filled.last().copy(alpha = 0.5f))
+                    .background(Brush.linearGradient(filled), CircleShape)
+                bare -> Modifier
+                else -> Modifier.pillPanel(CircleShape)
+            },
+        )
+        Box(modifier = visual, contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 modifier = Modifier.size(QyraTokens.CtrlIcon),
-                tint = iconTint,
+                tint = if (filled != null) Color.White else iconTint,
             )
         }
     }
@@ -841,12 +878,15 @@ private fun Sidebar(
         if (query.isBlank()) sessions else sessions.filter { it.title.contains(query, ignoreCase = true) }
     }
 
-    // 抽屉容器：surface 86% + 发丝线，**不用投影**（深色底上投影等于没画）。
-    // 不透明度不拉满：0.99 会读成"第二块黑"，把背后的页面渐变整个切断。
+    // 抽屉容器：**不透明** surfaceVariant（#1B2231）+ 右缘发丝线，不用投影。
+    //
+    // 2.4 用的是 surface@86%，深色下背后的渐变标题与三张预设卡会透上来，
+    // 和抽屉里的文字叠成两层字 —— 这不是"玻璃感"，是可读性事故。
+    // 抽屉是"盖住页面"的容器，玻璃只留给顶栏那种浮件。
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(topEnd = QyraTokens.RadiusLg, bottomEnd = QyraTokens.RadiusLg))
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)),
+            .background(MaterialTheme.colorScheme.surfaceVariant),
     ) {
         // 统一的左内边距 16：会话列表要"通栏"（选中渐变铺满抽屉），所以内边距不放在
         // 外层 Column 上，而是由每一段自己带 —— 否则列表行的图标会被推到距边 32。
@@ -983,12 +1023,18 @@ private fun TabStrip(
                     .fillMaxHeight()
                     .then(
                         if (selected) {
-                            // 选中：模式渐变的实底。和顶栏分段、选中会话同一套色，不引入新色。
+                            // 选中：模式渐变的实底 + 满色描边。描边不给 alpha：
+                            // 紫色 #7A5CFF 压在 #1A1C22 上，alpha .55 只有 2.05:1，
+                            // 抗锯齿一糊就跌破 3:1；满色是 3.90:1，线宽可以收到 0.75dp。
                             Modifier
                                 .clip(shape)
                                 .background(Brush.linearGradient(mode.colors))
+                                .border(1.dp, mode.colors.last(), shape)
                         } else {
-                            Modifier.pillPanel(shape)
+                            Modifier
+                                .pillPanel(shape)
+                                // 未选中也要一条模式色描边？不要 —— 那会让四个 Tab
+                                // 都在抢色。未选中的"可点击"只靠容器边界表达。
                         },
                     )
                     .clickable(role = Role.Tab, onClick = { onTab(t) })
@@ -1035,7 +1081,7 @@ private fun SessionSearchField(
             imageVector = Icons.Rounded.Search,
             contentDescription = null,
             modifier = Modifier.size(16.dp),
-            tint = scheme.onSurfaceVariant,
+            tint = qyraMutedColor(),
         )
         Spacer(Modifier.width(6.dp))
         BasicTextField(
@@ -1051,7 +1097,9 @@ private fun SessionSearchField(
                     Text(
                         text = "搜索会话",
                         fontSize = 13.sp,
-                        color = scheme.onSurfaceVariant,
+                        // 占位符走三级色：和真正输入进去的正文（一级色）拉开，
+                        // 一眼能分清"这里还空着"。
+                        color = qyraMutedColor(),
                         maxLines = 1,
                     )
                 }
@@ -1147,11 +1195,15 @@ private fun SidebarConfigShortcut(
     // 第二行是"现在真实在用什么"：DeepSeek 报已保存的模型名；
     // AiQyll 不跑本机模型，写清楚，免得用户以为换个名字模型就换了。
     val subtitle = when (mode) {
-        QyraMode.DeepSeek -> modelName
-        QyraMode.AiQyll -> "未接管 · 不使用本机模型"
+        QyraMode.DeepSeek -> modelName.ifBlank { "未选择模型" }
+        // 字数上限 12：卡高定死在 68，两行字各占 18/16dp 行高，
+        // 再长就会在 textScale 放大时被卡片下缘切掉（2.4 的 OBS）。
+        QyraMode.AiQyll -> "未接管 · 不用本机模型"
     }
     Surface(
-        modifier = modifier.fillMaxWidth().height(56.dp),
+        // 56 装两行 13/11 文字只剩 6dp 余量，系统字号一放大就切半行。
+        // 68 = 12 + 18 + 2 + 16 + 12 + 8 的余量，副标再长也留着一行气口。
+        modifier = modifier.fillMaxWidth().heightIn(min = 68.dp),
         shape = RoundedCornerShape(QyraTokens.RadiusSm),
         // 沿用现状：surfaceVariant@0.5 + outline 边。比上面的白 6% 胶囊更"实"一点，
         // 因为它是这一屏唯一要引导用户去点的东西。
@@ -1160,7 +1212,7 @@ private fun SidebarConfigShortcut(
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .clickable(
                     onClickLabel = "打开模型与参数",
                     role = Role.Button,
@@ -1169,8 +1221,7 @@ private fun SidebarConfigShortcut(
                 .semantics(mergeDescendants = true) {
                     contentDescription = "模型与参数，当前 $subtitle"
                 }
-                // 竖向 10 只作缓冲：卡高 56 是定死的，两行字靠 Row 的居中对齐摆正。
-                .padding(horizontal = QyraTokens.GapMd, vertical = 10.dp),
+                .padding(horizontal = QyraTokens.GapMd, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -1184,15 +1235,19 @@ private fun SidebarConfigShortcut(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "模型与参数",
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
                     fontWeight = FontWeight.Medium,
                     color = scheme.onSurface,
                     maxLines = 1,
                 )
                 Text(
                     text = subtitle,
-                    fontSize = 10.5.sp,
-                    color = scheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    // 显式行高：默认行高在 11sp 上是 15.4，与 18 的上一行叠起来
+                    // 会把卡撑到 70 以上；写死 16 才能和 68 的卡高对齐。
+                    lineHeight = 16.sp,
+                    color = qyraMutedColor(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1201,7 +1256,7 @@ private fun SidebarConfigShortcut(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = null,
                 modifier = Modifier.size(16.dp),
-                tint = scheme.onSurfaceVariant,
+                tint = qyraMutedColor(),
             )
         }
     }

@@ -174,7 +174,7 @@ fun QyraStatusPill(
     }
 }
 
-/** 通用卡片：细线 + 半透明填充，不用阴影（层次靠材质不靠投影）。 */
+/** 通用卡片：细线 + 实底，不用阴影（层次靠表面亮度差，不靠投影）。 */
 @Composable
 fun QyraCard(
     modifier: Modifier = Modifier,
@@ -184,7 +184,10 @@ fun QyraCard(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(QyraTokens.RadiusMd),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+        // 2.5：由 surface@0.72 改成实底。72% 的卡片叠在渐变页面上，四角的颜色会跟着
+        // 页面渐变漂一格，一排卡片并排时看起来"每张底色都不一样"——这正是用户说的
+        // "配色杂乱"。改成实底后所有卡片同色，边界交给发丝线。
+        color = MaterialTheme.colorScheme.surface,
         border = androidx.compose.foundation.BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
         content = {
             Column(modifier = Modifier.padding(padding)) { content() }

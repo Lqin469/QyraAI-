@@ -51,6 +51,7 @@ import 'package:dsh_app/ui/theme/shapes.dart';
 import 'package:dsh_app/ui/theme/surfaces.dart';
 import 'package:dsh_app/ui/theme/typography.dart';
 
+import '../engine/qyra_deepseek.dart';
 import '../input/qyra_document_picker.dart';
 import '../input/qyra_draft_store.dart';
 import '../theme/qyra_brand.dart';
@@ -491,6 +492,14 @@ class QyraMessage {
 
   /// 该条消息属于哪个模式（切换模式后旧消息仍标原模式，避免混淆）。
   final QyraMode? mode;
+
+  /// 流式输出用：同一条消息每来一段就换一次正文。
+  ///
+  /// 不可变 + copyWith 而不是把 text 改成可变字段：列表项重建时 Flutter 靠
+  /// 引用比较判断"要不要重绘这一行"，就地改字段会让新正文在旧引用上，
+  /// 上层根本收不到变化 —— 表现是"流完了但气泡还是空的"。
+  QyraMessage copyWith({String? text}) =>
+      QyraMessage(id: id, fromUser: fromUser, text: text ?? this.text, mode: mode);
 }
 
 class QyraChatShell extends StatefulWidget {
@@ -546,6 +555,51 @@ class _QyraChatShellState extends State<QyraChatShell>
   /// 宿主当前的模型名。空串表示还没拿到（或宿主没配）；此时胶囊的读屏标签
   /// 只读「模式 + 状态 + 模型与参数」，不编一个模型名出来。
   var _model = '';
+
+  /// 宿主推来的完整配置：模型 id / 温度 / Top-P / 最大 Token / 密钥 / Base URL。
+  ///
+  /// 2.5 之前这里只留了 `_model` 一个字符串，因为页面不发请求，模型名只用来拼读屏标签。
+  /// 现在内置 DeepSeek 是真发请求的，密钥与采样参数都得在 Dart 侧拿得到 ——
+  /// 但**仍然只有宿主持久化**：Dart 不写盘、不上传，进程结束就丢。
+  QyraModelConfig _config = const QyraModelConfig(
+    model: '',
+    temperature: 0.7,
+    topP: 0.95,
+    maxTokens: 0,
+    contextLength: 0,
+    apiKey: '',
+    baseUrl: '',
+  );
+
+  /// 内置 DeepSeek 引擎。页面级单例：切模式/清空会话时 [QyraDeepSeekEngine.abort] 要真掐断。
+  final _engine = QyraDeepSeekEngine();
+
+  /// 当前这一条流。清空会话、切模式、退出页面都要取消它，否则旧回复会继续往
+  /// 新会话的气泡里塞字。
+  StreamSubscription<String>? _replyStream;
+
+  /// 正在流式输出的那条消息在 [_messages] 里的下标；null = 当前没有流。
+  int? _streamingIndex;
+
+  /// 密钥与模型都填了才算"发得出去"。只在 deepSeek 链路下有意义。
+  bool get _engineReady =>
+      _config.apiKey.trim().isNotEmpty && _config.model.trim().isNotEmpty;
+
+  /// 空态副标题的一句话状态。
+  ///
+  /// 绝不写"已接入"这种完成时：密钥配好只代表**参数齐了**，能不能通要真发一次才知道。
+  /// 所以这里写「已配置密钥」，把"是否真的通"留给发送后的错误提示去回答。
+  String get _statusLine => switch (_mode) {
+        QyraMode.deepSeek =>
+          _engineReady ? '内置 DeepSeek · 已配置密钥' : '内置 DeepSeek · 未配置密钥',
+        QyraMode.aiQyll => '${_mode.caption} · ${_mode.status}',
+      };
+
+  /// 状态胶囊里的短状态（24dp 高只放得下四五个字）。
+  String get _statusShort => switch (_mode) {
+        QyraMode.deepSeek => _engineReady ? '已配置' : '未配置',
+        QyraMode.aiQyll => _mode.status,
+      };
 
   /// 菜单逻辑开关（用于遮罩与动画目标）。
   var _menuOpen = false;
@@ -613,11 +667,25 @@ class _QyraChatShellState extends State<QyraChatShell>
     widget.host.bindHostListener(
       onMode: (mode) {
         if (!mounted || mode == _mode) return;
-        setState(() => _mode = mode);
+        // 切模式等于换执行链路：正在跑的流必须停，否则 DeepSeek 的回复会继续
+        // 写进切换后的 AiQyll 会话里，两条链路的文案混在一条气泡上。
+        _cancelReplyStream();
+        setState(() {
+          _mode = mode;
+          _pending = false;
+        });
       },
       onConfig: (config) {
-        if (!mounted || config.model == _model) return;
-        setState(() => _model = config.model);
+        if (!mounted) return;
+        final before = _config;
+        _config = config;
+        // 只在"会影响界面/可发性"的字段变化时重建：温度滑块拖一次会推一整包，
+        // 每次都 setState 会让整页跟着重绘。
+        if (before.model != config.model ||
+            before.apiKey != config.apiKey ||
+            before.baseUrl != config.baseUrl) {
+          setState(() => _model = config.model);
+        }
       },
       onDragState: _onDragState,
       onFilesDropped: _onFilesDropped,
@@ -628,10 +696,16 @@ class _QyraChatShellState extends State<QyraChatShell>
       if (!mounted || mode == null || mode == _mode) return;
       setState(() => _mode = mode);
     });
-    // 模型名只进胶囊的读屏标签，但仍然要拉一次：读屏用户同样需要知道当前模型。
+    // 配置要拉一次：模型名进读屏标签，密钥/Base URL/采样参数给内置引擎用。
     widget.host.fetchConfig().then((config) {
-      if (!mounted || config == null || config.model.isEmpty || config.model == _model) return;
-      setState(() => _model = config.model);
+      if (!mounted || config == null) return;
+      final before = _config;
+      _config = config;
+      if (before.model != config.model ||
+          before.apiKey != config.apiKey ||
+          before.baseUrl != config.baseUrl) {
+        setState(() => _model = config.model);
+      }
     });
   }
 
@@ -644,6 +718,9 @@ class _QyraChatShellState extends State<QyraChatShell>
     _dropExitTimer?.cancel();
     _pickWatchdog?.cancel();
     _replyTimer?.cancel();
+    // 先掐流再 dispose 控制器：流的回调里会 setState 并读 `_scroll`。
+    _cancelReplyStream();
+    _engine.dispose();
     _pillFade.dispose();
     // 页面被销毁（宿主关掉覆盖页 / 进程回收）时把最后一段文字落盘。
     // 先 flush 再 dispose controller，否则读不到 text。
@@ -1113,6 +1190,9 @@ class _QyraChatShellState extends State<QyraChatShell>
     final dropped = List<QyraAttachment>.of(_attachments);
     _replyTimer?.cancel();
     _replyTimer = null;
+    // 真请求也要掐：不掐的话 socket 还在吐字，setState 会把它们写进**已经清空**的
+    // 新会话，看起来就是"清了又冒出来"。
+    _cancelReplyStream();
     setState(() {
       _messages.clear();
       _attachments.clear();
@@ -1141,6 +1221,12 @@ class _QyraChatShellState extends State<QyraChatShell>
         : (text.isEmpty ? '〔$count 个附件〕' : '$text\n〔附 $count 个附件〕');
     // 先把要清掉的附件留下来，setState 之后列表就空了，删临时文件需要它。
     final sent = List<QyraAttachment>.of(_attachments);
+    // 历史在 add 之前拍快照：这一轮的用户话单独作为最后一条 turn 拼进去，
+    // 从 `_messages` 里再取一次会把刚 add 的这条重复带进请求体。
+    final history = <QyraChatTurn>[
+      for (final m in _messages)
+        QyraChatTurn(m.fromUser ? 'user' : 'assistant', m.text),
+    ];
 
     _composer.clear();
     // 发出去的正文不再是草稿：立刻落空串，别等防抖那 400ms（中途被杀进程会复活）。
@@ -1150,6 +1236,12 @@ class _QyraChatShellState extends State<QyraChatShell>
     setState(() {
       _messages.add(QyraMessage(id: _nextId++, fromUser: true, text: label, mode: mode));
       _pending = true;
+      // 真链路先占一条空的助手消息：流每来一段就换它的正文，
+      // 而不是等全部收完再"啪"地出现一整段。
+      if (mode == QyraMode.deepSeek) {
+        _messages.add(QyraMessage(id: _nextId++, fromUser: false, text: '', mode: mode));
+        _streamingIndex = _messages.length - 1;
+      }
       // 附件发完即弃：本轮没有上传链路，留着只会让人以为「已经传上去了」。
       _attachments.clear();
       _hasContent = false;
@@ -1160,6 +1252,12 @@ class _QyraChatShellState extends State<QyraChatShell>
     _pillFade.forward();
     unawaited(_purgeTempFiles(sent));
     _scrollToEnd();
+
+    if (mode == QyraMode.deepSeek) {
+      _startStream(history, label, count);
+      return;
+    }
+    // AiQyll 仍然没有执行后端：如实回一条"未接管"，不假装在跑。
     _replyTimer?.cancel();
     _replyTimer = Timer(AppMotion.slow, () {
       if (!mounted) return;
@@ -1169,16 +1267,102 @@ class _QyraChatShellState extends State<QyraChatShell>
           QyraMessage(
             id: _nextId++,
             fromUser: false,
-            text: (mode == QyraMode.deepSeek
-                    ? '内置 DeepSeek 引擎尚未接入，这条是界面演示回执。\n接入后这里会流式输出推理与答案。'
-                    : 'AiQyll 的容器与终端尚未接管，这条是界面演示回执。\n接入后这里会输出真实命令与文件改动。') +
-                tail,
+            text: 'AiQyll 的容器与终端尚未接管，这条是界面演示回执。\n接入后这里会输出真实命令与文件改动。' + tail,
             mode: mode,
           ),
         );
         _pending = false;
       });
       _scrollToEnd();
+    });
+  }
+
+  /// 起一条真实的流式请求。
+  ///
+  /// 三条约定：
+  ///   · **先占位再流**：助手消息在 [send] 里已经 add 好了，这里只负责往里写正文；
+  ///   · **下标校验**：清空会话 / 切模式后 `_streamingIndex` 会变，回调里先比对下标，
+  ///     对不上就整段丢弃 —— 不做这个校验，旧流会写进新会话的某条消息；
+  ///   · **错误即正文**：失败信息直接写进气泡（而不是弹 SnackBar），用户翻回去还看得见。
+  void _startStream(List<QyraChatTurn> history, String prompt, int attachmentCount) {
+    // 先取下标再取消旧流：`_cancelReplyStream` 会把 `_streamingIndex` 置空
+    // （它默认是"这一轮不要了"），顺序反了就会拿到 null 直接 return ——
+    // 表现是气泡永远空白、连错误都不出现。
+    final index = _streamingIndex;
+    if (index == null) return;
+    _cancelReplyStream();
+    _streamingIndex = index;
+
+    final buffer = StringBuffer();
+    final request = QyraChatRequest(
+      apiKey: _config.apiKey,
+      baseUrl: _config.baseUrl,
+      model: _config.model,
+      temperature: _config.temperature,
+      topP: _config.topP,
+      maxTokens: _config.maxTokens,
+      turns: [...history, QyraChatTurn('user', prompt)],
+    );
+
+    _replyStream = _engine.stream(request).listen(
+      (delta) {
+        if (!mounted || _streamingIndex != index) return;
+        buffer.write(delta);
+        setState(() {
+          _messages[index] = _messages[index].copyWith(text: buffer.toString());
+        });
+        _scrollWhileStreaming();
+      },
+      onError: (Object error) {
+        if (!mounted || _streamingIndex != index) return;
+        final message = error is QyraEngineException ? error.message : '请求失败：$error';
+        setState(() {
+          _messages[index] = _messages[index].copyWith(text: '⚠ $message');
+          _pending = false;
+          _streamingIndex = null;
+        });
+        _replyStream = null;
+        _scrollToEnd();
+      },
+      onDone: () {
+        if (!mounted) return;
+        if (_streamingIndex != index) return;
+        setState(() {
+          if (buffer.isEmpty) {
+            _messages[index] = _messages[index].copyWith(text: '（接口返回了空回复）');
+          } else if (attachmentCount > 0) {
+            // 附件仍没有上传链路：回复末尾如实补一句，不然用户以为模型看过图。
+            _messages[index] = _messages[index].copyWith(
+              text: '${buffer.toString()}\n\n〔已附 $attachmentCount 个附件，本轮未上传，模型看不到内容〕',
+            );
+          }
+          _pending = false;
+          _streamingIndex = null;
+        });
+        _replyStream = null;
+        _scrollToEnd();
+      },
+      cancelOnError: true,
+    );
+  }
+
+  /// 取消当前流。清空会话、切模式、页面销毁都走这里。
+  void _cancelReplyStream() {
+    final stream = _replyStream;
+    _replyStream = null;
+    _streamingIndex = null;
+    _engine.abort();
+    unawaited(stream?.cancel());
+  }
+
+  /// 流式输出时的跟随滚动：直接跳，不做动画。
+  ///
+  /// 增量每几十毫秒来一次，用 `animateTo` 会让滚动动画永远追不上新的 maxScrollExtent，
+  /// 表现是"内容是长了但看不清最后一行"。跳到底反而稳。
+  void _scrollWhileStreaming() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scroll.hasClients) return;
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
     });
   }
 
@@ -1244,6 +1428,7 @@ class _QyraChatShellState extends State<QyraChatShell>
                                   // 那会把"内容比屏幕高"这一支变成贴顶且滚不动。
                                   ? _EmptyState(
                                       mode: _mode,
+                                      subtitle: _statusLine,
                                       maxWidth: tablet ? _emptyTabletWidth : _emptyPhoneWidth,
                                       onPreset: _send,
                                     )
@@ -1339,6 +1524,7 @@ class _QyraChatShellState extends State<QyraChatShell>
       key: _dockKey,
       mode: _mode,
       model: _model,
+      status: _statusShort,
       composer: _composer,
       composerFocus: _composerFocus,
       attachments: _attachments,
@@ -1390,22 +1576,27 @@ class _PageBackdrop extends StatelessWidget {
       child: Stack(
         children: [
           Positioned(
-            left: -140,
-            bottom: -160,
+            // 2.5：雾光从「左下角一大团圆」收成「远处一抹」。
+            // 原来 420dp / alpha 0.30 且圆心就在屏幕内左下，正好压在空态副标题和三张
+            // 预设卡底下 —— 深色底上那一片被抬到 #1E3A3A 一档，13sp 的灰字掉到 4:1 出头。
+            // 现在：直径 360、alpha 深色 0.14 / 浅色 0.10，圆心再往外推 40dp，
+            // 只留一层"这页有主色"的暗示，不再和任何文字抢地盘。
+            left: -180,
+            bottom: -200,
             child: TweenAnimationBuilder<Color?>(
               tween: ColorTween(end: g.last),
               duration: AppMotion.emphasized,
               curve: AppMotion.std,
               builder: (context, color, _) => IgnorePointer(
                 child: Container(
-                  width: 420,
-                  height: 420,
+                  width: 360,
+                  height: 360,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     gradient: RadialGradient(
                       colors: [
-                        (color ?? g.last).withValues(alpha: dark ? 0.30 : 0.18),
-                        (color ?? g.last).withValues(alpha: dark ? 0.08 : 0.05),
+                        (color ?? g.last).withValues(alpha: dark ? 0.14 : 0.10),
+                        (color ?? g.last).withValues(alpha: dark ? 0.04 : 0.02),
                         Colors.transparent,
                       ],
                       stops: const [0.0, 0.55, 1.0],
@@ -1437,9 +1628,18 @@ class _PageBackdrop extends StatelessWidget {
 ///     现在的写法：矮屏（平板横屏可用高不到 400）撑满高度照常滚动，高屏
 ///     靠 minHeight 把整组顶到中间。
 class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.mode, required this.maxWidth, required this.onPreset});
+  const _EmptyState({
+    required this.mode,
+    required this.subtitle,
+    required this.maxWidth,
+    required this.onPreset,
+  });
 
   final QyraMode mode;
+
+  /// 状态行。由页面算好传进来 —— "未配置密钥 / 已配置密钥"取决于宿主推来的配置，
+  /// 空态自己拿不到，也不该去猜。
+  final String subtitle;
 
   /// 整组的宽度上限。
   final double maxWidth;
@@ -1479,42 +1679,45 @@ class _EmptyState extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   QyraOrbitArt(size: artSize, colors: mode.gradient),
-                  const SizedBox(height: QyraBrand.gapLg),
+                  const SizedBox(height: 20),
                   AnimatedSwitcher(
                     duration: AppMotion.standard,
                     child: Column(
                       key: ValueKey(mode),
                       children: [
-                        // 渐变刷在文字上：`ShaderMask` 的着色范围就是这段文字的
-                        // 外接矩形，所以三段色（紫 → 蓝 → 青）全长都能铺开，
-                        // 不会只剩下最左一段。
-                        ShaderMask(
-                          blendMode: BlendMode.srcIn,
-                          shaderCallback: (bounds) => QyraBrand.gradient.createShader(bounds),
-                          child: Text(
-                            mode == QyraMode.deepSeek ? '直接问，或让它读代码' : '让它动手，而不只是说说',
-                            textAlign: TextAlign.center,
-                            style: AppType.display(size: 26, color: scheme.onSurface)
-                                .copyWith(fontWeight: FontWeight.w600),
+                        // 2.5：渐变刷从标题上**撤掉**。
+                        //
+                        // 「让它动手，而不只是说说」是 11 个字，紫→蓝→青三段铺在这么长的
+                        // 一行上，右半句会走到高亮青、左半句停在深紫，同一句话看起来像
+                        // 两个不同层级的字拼起来的 —— 用户说的"文字不清晰"有一半出在这。
+                        // 现在的做法：标题恒定一级文字色（16.4:1，双模式通用），
+                        // 模式感交给上方的插画光晕与顶栏分段，不在文字上再做文章。
+                        Text(
+                          mode == QyraMode.deepSeek ? '直接问，或让它读代码' : '让它动手，而不只是说说',
+                          textAlign: TextAlign.center,
+                          style: AppType.display(size: 22, color: scheme.onSurface).copyWith(
+                            fontWeight: FontWeight.w600,
+                            height: 1.28,
+                            letterSpacing: -0.2,
                           ),
                         ),
-                        const SizedBox(height: QyraBrand.gapXs),
+                        const SizedBox(height: 8),
                         // 副标题必须带状态：只写 caption 等于把"未接入 / 未接管"
                         // 这条坏消息藏起来，用户会以为发出去就有人接。
                         Text(
-                          '${mode.caption} · ${mode.status}',
+                          subtitle,
                           textAlign: TextAlign.center,
                           style: TextStyle(fontSize: 13, height: 1.5, color: scheme.onSurfaceVariant),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: QyraBrand.gapLg),
+                  const SizedBox(height: 24),
                   // 预设卡**竖排**，不排三列：480 宽下每列只有 154.7dp，而
                   // 「读一遍这个仓库」一行要给 177dp，排三列必截断。
                   ...mode.presets.map(
                     (p) => Padding(
-                      padding: const EdgeInsets.only(bottom: QyraBrand.gapSm),
+                      padding: const EdgeInsets.only(bottom: 14),
                       child: _PresetCard(
                         icon: p.$1,
                         title: p.$2,
@@ -1556,6 +1759,7 @@ class _PresetCardState extends State<_PresetCard> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     return AnimatedScale(
       scale: _pressed ? AppMotion.pressScale : 1.0,
       duration: AppMotion.press,
@@ -1565,9 +1769,30 @@ class _PresetCardState extends State<_PresetCard> {
         onTapCancel: () => setState(() => _pressed = false),
         onTapUp: (_) => setState(() => _pressed = false),
         onTap: widget.onTap,
-        child: GlassSurface(
-          tier: GlassTier.card,
-          padding: const EdgeInsets.symmetric(horizontal: QyraBrand.gapMd, vertical: 11),
+        // 2.5：不再用 GlassSurface。
+        //
+        // 原因有两个：
+        //   1. 深色卡的填充只有 white 5%，叠在页面渐变上约 1.10:1 —— 三张卡和背景
+        //      几乎糊在一起，这是用户说的"排版不美观"里最直接的一条；
+        //   2. 图标底原来是模式渐变实底，三张卡就是三块高饱和色，一屏里出现
+        //      三次模式色，跟顶栏、⊕ 抢注意力。
+        // 现在：实底卡（深色 #141A26 / 浅色纯白）+ 1dp 收边线，图标退成
+        // 「白色 10% 内容器 + 模式色图标」—— 模式感保留，但只是一笔线条。
+        child: Container(
+          // 单测断言预设卡的宽度与高度，用 Key 定位（卡片本体已不再是 GlassSurface，
+          // 按类型找会连图标内层容器一起命中）。
+          key: ValueKey<String>('qyra-preset-${widget.title}'),
+          padding: const EdgeInsets.symmetric(horizontal: QyraBrand.gapMd, vertical: 12),
+          decoration: BoxDecoration(
+            color: dark ? const Color(0xFF141A26) : Colors.white,
+            borderRadius: AppShape.radiusMd,
+            border: Border.all(
+              width: 1,
+              color: dark
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : Colors.black.withValues(alpha: 0.06),
+            ),
+          ),
           child: Row(
             children: [
               Container(
@@ -1575,9 +1800,11 @@ class _PresetCardState extends State<_PresetCard> {
                 height: 32,
                 decoration: BoxDecoration(
                   borderRadius: AppShape.radiusSm,
-                  gradient: LinearGradient(colors: widget.gradient),
+                  color: dark
+                      ? Colors.white.withValues(alpha: 0.10)
+                      : Colors.black.withValues(alpha: 0.05),
                 ),
-                child: Icon(widget.icon, size: 17, color: Colors.white),
+                child: Icon(widget.icon, size: 17, color: widget.gradient.first),
               ),
               const SizedBox(width: QyraBrand.gapMd),
               Expanded(
@@ -1586,8 +1813,9 @@ class _PresetCardState extends State<_PresetCard> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w500,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    height: 1.35,
                     color: scheme.onSurface,
                   ),
                 ),
@@ -1614,6 +1842,7 @@ class _ControlDock extends StatelessWidget {
     super.key,
     required this.mode,
     required this.model,
+    required this.status,
     required this.composer,
     required this.composerFocus,
     required this.attachments,
@@ -1635,6 +1864,9 @@ class _ControlDock extends StatelessWidget {
   /// 宿主当前的模型名。**只进状态胶囊的读屏标签**，界面上不再占位置
   /// （顶栏与抽屉的快捷卡已经承担了模型展示）。空串 = 还没拉到 / 没配。
   final String model;
+
+  /// 胶囊上的状态短句（未配置 / 已配置 / 未接管）。
+  final String status;
   final TextEditingController composer;
   final FocusNode composerFocus;
   final List<QyraAttachment> attachments;
@@ -1792,6 +2024,7 @@ class _ControlDock extends StatelessWidget {
                   child: _StatusPill(
                     mode: mode,
                     model: model,
+                    status: status,
                     onTap: () => onOpenPanel('config'),
                   ),
                 ),
@@ -2007,9 +2240,18 @@ class _PlusButtonState extends State<_PlusButton> {
 ///   · **用 shortLabel 而不是 label**：`内置 DeepSeek · 未接入` 比
 ///     `DeepSeek · 未接入` 宽出一倍，24dp 高、单行的胶囊在 320dp 屏上会被挤爆。
 class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.mode, required this.model, required this.onTap});
+  const _StatusPill({
+    required this.mode,
+    required this.model,
+    required this.status,
+    required this.onTap,
+  });
 
   final QyraMode mode;
+
+  /// 状态短句。由页面按「链路 + 配置是否齐全」算出，不写死在 mode 上 ——
+  /// 同一个 DeepSeek 模式，配了密钥和没配密钥是两件事。
+  final String status;
 
   /// 宿主当前的模型名。只进读屏标签，不画在界面上。空串 = 还没拉到 / 没配。
   final String model;
@@ -2039,8 +2281,15 @@ class _StatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final text = '${mode.shortLabel} · ${mode.status}';
-    // 模型名拼进标签的后半段：读屏用户听到的是「DeepSeek · 未接入；当前模型
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final text = '${mode.shortLabel} · $status';
+    // 材质与状态点都分深浅两档：2.5 之前这里写死"白 6% + 白 8% 线 + 橙色点"，
+    // 浅色主题下三样全废（白线白底看不见、橙点 1.9:1）。
+    final fill = dark ? Colors.white.withValues(alpha: 0.06) : Colors.black.withValues(alpha: 0.04);
+    final line = dark ? Colors.white.withValues(alpha: 0.10) : Colors.black.withValues(alpha: 0.08);
+    // 浅色用深金：Warn 在白底只有 1.9:1，等于"看不见但看起来有"。
+    final dot = dark ? dotColor : const Color(0xFFB26A00);
+    // 模型名拼进标签的后半段：读屏用户听到的是「DeepSeek · 未配置；当前模型
     // deepseek-chat，模型与参数，双击打开」，视觉上仍然只有 24dp 的三个元素。
     final label = model.isEmpty
         ? '$text；模型与参数，双击打开'
@@ -2071,13 +2320,13 @@ class _StatusPill extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: QyraBrand.gapSm),
                   decoration: ShapeDecoration(
                     shape: const StadiumBorder(),
-                    color: Colors.white.withValues(alpha: 0.06),
+                    color: fill,
                   ),
                   // 发丝线挂在前景的 StadiumBorder 上：与胶囊同源，两端半圆处
                   // 线宽不会被拉伸，也不会像 decoration 那样吃掉 0.8 的内宽。
                   foregroundDecoration: ShapeDecoration(
                     shape: StadiumBorder(
-                      side: BorderSide(color: Colors.white.withValues(alpha: 0.08), width: 0.8),
+                      side: BorderSide(color: line, width: 0.8),
                     ),
                   ),
                   child: Row(
@@ -2086,7 +2335,7 @@ class _StatusPill extends StatelessWidget {
                       Container(
                         width: 6,
                         height: 6,
-                        decoration: const BoxDecoration(color: dotColor, shape: BoxShape.circle),
+                        decoration: BoxDecoration(color: dot, shape: BoxShape.circle),
                       ),
                       const SizedBox(width: 6),
                       // 必须 Flexible：textScale 2.0 时 `DeepSeek · 未接入` 一行要

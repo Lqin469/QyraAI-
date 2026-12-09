@@ -4,18 +4,39 @@ import android.content.Context
 import com.qyra.ai.ui.QyraMode
 
 /**
- * 可选的模型名。
+ * 可选的模型。
  *
- * **全部是占位项**：本版没有任何真实 API 调用，模型名只用于让面板具备完整的
- * 形态与持久化链路。接入真实接口时这张表要换成「后端实际提供的模型 id + 显示名」，
- * 不要在这里硬编造能力（上下文长度、价格等）。
+ * 2.5 起这不再是占位项：`id` 就是发给接口的真实模型名，`label` 才是给人看的名字。
+ * 两者必须分开 —— 面板上写「DeepSeek-V3」，请求里必须发 `deepseek-chat`，
+ * 拿显示名去请求会直接 400。
+ *
+ * 列表里只留 DeepSeek 官方两个模型：这个面板配的是"内置 DeepSeek"这条链路，
+ * 塞进 GPT-4o / Claude 只会让用户以为换个名字就能用同一把密钥跑别家。
  */
+data class QyraModelOption(val id: String, val label: String)
+
 val QyraModelOptions = listOf(
-    "DeepSeek-V3",
-    "DeepSeek-R1",
-    "GPT-4o",
-    "Claude Sonnet",
+    QyraModelOption("deepseek-chat", "DeepSeek-V3"),
+    QyraModelOption("deepseek-reasoner", "DeepSeek-R1（推理）"),
 )
+
+/**
+ * 2.4 存的是显示名（"DeepSeek-V3"），2.5 存 id。
+ *
+ * 老用户的 sp 里留着旧值，不做映射的话下拉框会是空的、请求里也会发一个不存在的模型名。
+ * 认不出的值统一回落到默认模型，不保留脏数据。
+ */
+fun migrateModelId(stored: String): String {
+    val byId = QyraModelOptions.firstOrNull { it.id == stored }
+    if (byId != null) return byId.id
+    val byLabel = QyraModelOptions.firstOrNull { it.label == stored || it.label.startsWith(stored) }
+    if (byLabel != null) return byLabel.id
+    return QyraModelOptions.first().id
+}
+
+/** 模型 id → 显示名；认不出就原样显示（用户可能手填了别的 id）。 */
+fun modelLabel(id: String): String =
+    QyraModelOptions.firstOrNull { it.id == id }?.label ?: id
 
 /**
  * 「模型与参数」面板的全部可持久化字段。
@@ -25,7 +46,7 @@ val QyraModelOptions = listOf(
  */
 data class QyraConfig(
     val mode: QyraMode = QyraMode.DeepSeek,
-    val model: String = QyraModelOptions.first(),
+    val model: String = QyraModelOptions.first().id,
     /** 0.0 精确 ↔ 2.0 创造。 */
     val temperature: Float = 0.7f,
     /** 0.0 ↔ 1.0，核采样。 */
@@ -54,7 +75,9 @@ class QyraConfigStore(context: Context) {
         val defaults = QyraConfig()
         return QyraConfig(
             mode = QyraMode.fromId(prefs.getString(KEY_MODE, null)),
-            model = prefs.getString(KEY_MODEL, null)?.takeIf { it.isNotBlank() } ?: defaults.model,
+            model = migrateModelId(
+                prefs.getString(KEY_MODEL, null)?.takeIf { it.isNotBlank() } ?: defaults.model,
+            ),
             // 越界值一律夹回合法区间：改过 sp 文件、旧版本遗留、手滑都可能造成脏数据。
             temperature = prefs.getFloat(KEY_TEMPERATURE, defaults.temperature).coerceIn(0f, 2f),
             topP = prefs.getFloat(KEY_TOP_P, defaults.topP).coerceIn(0f, 1f),
@@ -90,6 +113,18 @@ class QyraConfigStore(context: Context) {
         prefs.edit().putString(KEY_MODE, mode.id).apply()
     }
 
+    /**
+     * 外观偏好：0 跟随系统 / 1 强制深 / 2 强制浅。
+     *
+     * 与模型配置分开存：外观是"看一眼就会改"的显示项，和密钥放在一起只是历史巧合；
+     * 单独一对读写方法也让 MainActivity 不必为了记住深浅色去碰 QyraConfig。
+     */
+    fun loadThemeMode(): Int = prefs.getInt(KEY_THEME_MODE, 1).coerceIn(0, 2)
+
+    fun saveThemeMode(mode: Int) {
+        prefs.edit().putInt(KEY_THEME_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
     private companion object {
         const val PREFS = "qyra_config"
 
@@ -103,5 +138,6 @@ class QyraConfigStore(context: Context) {
         const val KEY_CONTEXT_LENGTH = "context_length"
         const val KEY_API_KEY = "api_key"
         const val KEY_BASE_URL = "base_url"
+        const val KEY_THEME_MODE = "theme_mode"
     }
 }

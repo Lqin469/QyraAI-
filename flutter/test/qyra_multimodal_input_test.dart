@@ -221,7 +221,9 @@ void main() {
 
     // 演示回执有 480ms 延时（AppMotion.slow）。
     await tester.pump(const Duration(milliseconds: 600));
-    expect(find.textContaining('已附带 1 个附件'), findsOneWidget);
+    // 2.5 起 DeepSeek 走真实接口，测试环境没有密钥：气泡里要如实报未配置，
+    // 不能假装发出去过。
+    expect(find.textContaining('还没有配置 API Key'), findsOneWidget);
 
     // 附件发完即清空：卡片不该还留在输入框上方。
     expect(find.byType(QyraAttachmentStrip), findsNothing);

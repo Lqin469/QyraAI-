@@ -104,6 +104,7 @@ import com.qyra.ai.ui.components.QyraModeOption
 import com.qyra.ai.ui.components.rememberWindowBlur
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.QyraModelOptions
+import com.qyra.ai.ui.config.modelLabel
 import com.qyra.ai.ui.theme.MonoFont
 import com.qyra.ai.ui.theme.QyraTokens
 import kotlinx.coroutines.delay
@@ -387,8 +388,10 @@ private fun ConfigPanel(
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
                                 .padding(horizontal = QyraTokens.GapLg)
-                                // 内容底部留出渐隐的高度，最后一张卡才能完整滚出来。
-                                .padding(bottom = FadeHeight),
+                                // 内容底部留出渐隐的高度 + 20dp 安全区：
+                                // 只留渐隐高度时，滚到底最后一项刚好停在渐隐里，
+                                // 滑块两端看着还是被裁掉。多出的 20dp 让人能把它拖出渐隐带。
+                                .padding(bottom = FadeHeight + 20.dp),
                             verticalArrangement = Arrangement.spacedBy(QyraTokens.GapMd),
                         ) {
                             RunModeSection(mode = mode, onModeChange = onModeChange)
@@ -522,7 +525,7 @@ private fun PanelHeader(sheet: Boolean, scrim: Boolean, onClose: () -> Unit) {
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "参数与密钥只存在本机；当前链路尚未接入真实推理",
+                    text = "参数与密钥只存在本机；内置 DeepSeek 走真实接口",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -625,8 +628,10 @@ private fun ModelSection(mode: QyraMode, draft: ConfigDraft) {
         }
         Spacer(Modifier.height(QyraTokens.GapSm))
         Text(
-            text = "以上模型与参数均为占位：本版还没有把任何请求发到真实接口，"
-                + "改它们只会改变本机保存的值。",
+            // 2.5 起这些参数是真的会进请求体（temperature / top_p / max_tokens 三项），
+            // 但「上下文长度」只是记录，接口不接受这个字段 —— 所以分开说，不一起打包成"都会生效"。
+            text = "Temperature / Top-P / 最大 Token 会随每次请求发出去；"
+                + "上下文长度只作本机记录，接口没有对应字段。",
             style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant,
         )
@@ -660,9 +665,11 @@ private fun ModelDropdown(mode: QyraMode, draft: ConfigDraft) {
                 )
                 Spacer(Modifier.width(QyraTokens.GapSm))
                 Text(
-                    text = draft.model,
+                    // 下拉框显示**显示名**，请求里发的是 id（deepseek-chat）。
+                    // 两者不同名是接口的现实，界面上不展示 id，免得用户以为要自己填。
+                    text = modelLabel(draft.model),
                     modifier = Modifier.weight(1f),
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
                     color = scheme.onSurface,
                 )
                 Icon(
@@ -676,13 +683,13 @@ private fun ModelDropdown(mode: QyraMode, draft: ConfigDraft) {
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             QyraModelOptions.forEach { option ->
                 DropdownMenuItem(
-                    text = { Text(text = option, fontSize = 13.5.sp) },
+                    text = { Text(text = option.label, fontSize = 13.sp) },
                     onClick = {
-                        draft.model = option
+                        draft.model = option.id
                         expanded = false
                     },
                     trailingIcon = {
-                        if (option == draft.model) {
+                        if (option.id == draft.model) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
                                 contentDescription = "当前模型",
@@ -731,9 +738,11 @@ private fun ParamSlider(
         label = "slider-thumb",
     )
     val colors = SliderDefaults.colors(
-        thumbColor = Color.White,
+        // 2.5：thumb 颜色不再由 Material 决定 —— 这一项保留是为了
+        // 「无障碍焦点环」与默认状态下的兜底，真正的图形在下面的 `thumb` 槽里自绘。
+        thumbColor = Color.Transparent,
         activeTrackColor = accent,
-        inactiveTrackColor = scheme.onSurfaceVariant.copy(alpha = 0.25f),
+        inactiveTrackColor = scheme.onSurfaceVariant.copy(alpha = 0.28f),
         // 刻度点关掉：20 个点会把短轨道画成一串，信息量还不如"这是离散档位"的文案。
         activeTickColor = Color.Transparent,
         inactiveTickColor = Color.Transparent,
@@ -744,13 +753,13 @@ private fun ParamSlider(
             Text(
                 text = label,
                 modifier = Modifier.weight(1f),
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
                 color = scheme.onSurfaceVariant,
             )
             Text(
                 text = display,
                 fontFamily = MonoFont,
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = accent,
             )
@@ -763,16 +772,28 @@ private fun ParamSlider(
             colors = colors,
             interactionSource = interaction,
             steps = steps,
+            // Material3 默认 thumb 是 4×44dp 的白色竖条 —— 在深色板上像一根插进去的白棍，
+            // 既不像"可以拖的把手"，也在 20 档的滑轨上过分抢眼。
+            // 换成 20dp 圆点（模式色填充 + 2dp 近白描边），外面套 44dp 的命中盒：
+            // 视觉是圆点，可点范围仍是 44（`hitTest` 先判 size，必须靠盒子撑开）。
             thumb = {
-                SliderDefaults.Thumb(
-                    interactionSource = interaction,
-                    modifier = Modifier.graphicsLayer {
-                        scaleX = thumbScale
-                        scaleY = thumbScale
-                    },
-                    colors = colors,
-                    enabled = true,
-                )
+                Box(
+                    modifier = Modifier.size(44.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .graphicsLayer {
+                                scaleX = thumbScale
+                                scaleY = thumbScale
+                            }
+                            .size(20.dp)
+                            .background(accent, CircleShape)
+                            // 描边用 #E8ECF6 而不是纯白：纯白对深底 19:1，
+                            // 这一圈会硬到像发光，反而看不出圆点本身是模式色。
+                            .border(2.dp, QyraTokens.OnDark, CircleShape),
+                    )
+                }
             },
             valueRange = valueRange,
         )
@@ -887,7 +908,7 @@ private fun ConnectionSection(
     }
 }
 
-/** 底部：两秒的「已保存」+ 渐变保存键。[scrim] 与头部同理，方向镜像。 */
+/** 底部：两秒的「已保存」+ 渐变保存键。上方一道 1dp 实线把按钮区和滚动区分开。 */
 @Composable
 private fun PanelFooter(mode: QyraMode, saved: Boolean, scrim: Boolean, onSave: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -901,10 +922,21 @@ private fun PanelFooter(mode: QyraMode, saved: Boolean, scrim: Boolean, onSave: 
                     Modifier
                 },
             )
+            // 2.5：按钮区与滚动区之间补一道 1dp 实线。
+            // 原来只靠滚动区底部那层渐隐收尾，最后一项（Top-P）被渐隐压掉半个轨道，
+            // 看起来像"保存键盖住了控件"。一条线 + 20dp 安全区，比继续加渐隐清楚。
+            .drawBehind {
+                drawLine(
+                    color = scheme.outline,
+                    start = Offset(0f, 0f),
+                    end = Offset(size.width, 0f),
+                    strokeWidth = 1.dp.toPx(),
+                )
+            }
             .padding(
                 start = QyraTokens.GapLg,
                 end = QyraTokens.GapLg,
-                top = QyraTokens.GapSm,
+                top = QyraTokens.GapMd,
                 bottom = QyraTokens.GapLg,
             ),
     ) {
