@@ -78,6 +78,7 @@ fun WorkspaceScreen(mode: QyraMode) {
                     detail = "无需容器，随应用启动 · DeepSeek 模式",
                     state = "已接入",
                     current = mode == QyraMode.DeepSeek,
+                    accent = mode.colors.last(),
                     rows = listOf(
                         "模型" to "DeepSeek-V3 / R1",
                         "协议" to "OpenAI 兼容 · SSE",
@@ -89,13 +90,14 @@ fun WorkspaceScreen(mode: QyraMode) {
                 BackendCard(
                     icon = Icons.Rounded.CloudQueue,
                     title = "本地容器",
-                    detail = "Alpine Linux + 终端 · AiQyll 模式",
-                    state = "未接管",
+                    detail = "本机 shell 已接管 · Alpine 容器未拉取",
+                    state = "部分接管",
                     current = mode == QyraMode.AiQyll,
+                    accent = mode.colors.last(),
                     rows = listOf(
+                        "终端" to "本机 /system/bin/sh",
                         "镜像" to "未拉取",
-                        "终端" to "未接管",
-                        "根文件系统" to "—",
+                        "根文件系统" to "App 私有目录",
                     ),
                 )
             }
@@ -106,6 +108,7 @@ fun WorkspaceScreen(mode: QyraMode) {
                     detail = "SSH / 加密隧道 · AiQyll 模式",
                     state = "未配置",
                     current = false,
+                    accent = mode.colors.last(),
                     rows = listOf(
                         "主机" to "—",
                         "认证" to "未保存",
@@ -124,6 +127,7 @@ private fun BackendCard(
     detail: String,
     state: String,
     current: Boolean,
+    accent: Color,
     rows: List<Pair<String, String>>,
 ) {
     QyraCard {
@@ -150,7 +154,9 @@ private fun BackendCard(
                     )
                     if (current) {
                         Spacer(Modifier.width(QyraTokens.GapSm))
-                        QyraStatusPill("当前模式", QyraTokens.Cyan, mono = true)
+                        // 「当前模式」的胶囊必须跟随模式色：写死 Cyan 会在 DeepSeek
+                        // 模式下让紫蓝页面上多出一个青绿标记，一屏两个色相。
+                        QyraStatusPill("当前模式", accent, mono = true)
                     }
                 }
                 Text(
@@ -159,9 +165,10 @@ private fun BackendCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            // 状态自己决定点色：「已接入」用 Ok 绿，其余（未接管 / 未配置）才配 Warn。
-                        // 写死 Warn 会让已经能用的那条链路挂着一个"警告"点。
-                        QyraStatusPill(state, if (state == "已接入") QyraTokens.Ok else QyraTokens.Warn)
+            // 状态自己决定点色：能用的链路配 Ok 绿，没接的才配 Warn。
+            // 写死 Warn 会让已经能用的那条链路挂着一个"警告"点。
+            val dotColor = if (state == "已接入" || state == "部分接管") QyraTokens.Ok else QyraTokens.Warn
+            QyraStatusPill(state, dotColor)
         }
         Spacer(Modifier.height(QyraTokens.GapMd))
         Surface(

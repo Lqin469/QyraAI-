@@ -91,8 +91,10 @@ enum QyraMode {
     label: '内置 DeepSeek',
     shortLabel: 'DeepSeek',
     caption: '内置引擎 · 无需容器',
-    status: '未接入',
-    statusDetail: '内置引擎尚未接入，当前为界面演示',
+    // 2.5 起内置引擎就是真接口了（SSE 流式、真实错误码），宿主顶栏也写着
+    // 「已接入」。这里继续挂「未接入」会让同一屏上出现两种说法。
+    status: '已接入',
+    statusDetail: '内置引擎走真实接口，需在「模型与参数」填 API Key',
   ),
 
   /// AiQyll：沿用 AiCode 的容器 / 终端 / 远程主机链路。
@@ -101,8 +103,10 @@ enum QyraMode {
     label: 'AiQyll',
     shortLabel: 'AiQyll',
     caption: '容器 / 终端 / 远程执行',
-    status: '未接管',
-    statusDetail: '容器与终端尚未接管，当前为界面演示',
+    // 2.7 起终端页接了真实本机 shell：三件执行链路里接管了第一件。
+    // 继续写「未接管」是漏报，写「已接入」是谎报，所以是「部分接管」。
+    status: '部分接管',
+    statusDetail: '本机终端已接管；容器与远程主机未接',
   );
 
   const QyraMode({
@@ -1619,7 +1623,11 @@ class _QyraChatShellState extends State<QyraChatShell>
           QyraMessage(
             id: _nextId++,
             fromUser: false,
-            text: 'AiQyll 的容器与终端尚未接管，这条是界面演示回执。\n接入后这里会输出真实命令与文件改动。' + tail,
+            // 2.7 起本机终端已接管，回执要指向真正能用的那一处，
+            // 否则用户读完还是不知道手机上现在到底能干什么。
+            text: 'AiQyll 还没有对话后端，这条是界面回执，不是模型回答。\n'
+                '本机终端已经接管（「终端」页可直接跑 ls / cat / grep 这类命令）；'
+                'Alpine 容器与远程主机仍未接入。' + tail,
             mode: mode,
           ),
         );

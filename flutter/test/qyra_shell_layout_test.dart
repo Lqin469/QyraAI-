@@ -255,7 +255,7 @@ void main() {
     host.pushMode(QyraMode.aiQyll);
     await tester.pump(const Duration(milliseconds: 500));
 
-    expect(find.text('AiQyll · 未接管'), findsOneWidget);
+    expect(find.text('AiQyll · 部分接管'), findsOneWidget);
     expect(find.text('在容器里跑一次构建'), findsOneWidget);
     expect(find.text('读一遍这个仓库'), findsNothing);
   });

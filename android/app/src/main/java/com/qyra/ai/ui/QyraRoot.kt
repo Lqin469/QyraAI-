@@ -90,6 +90,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -104,6 +105,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qyra.ai.terminal.QyraTerminal
 import com.qyra.ai.ui.components.QyraBrandMark
 import com.qyra.ai.ui.components.QyraDeleteSessionDialog
 import com.qyra.ai.ui.components.QyraSessionRow
@@ -121,6 +123,7 @@ import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.android.RenderMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -163,7 +166,9 @@ enum class QyraMode(
     val short: String,
 ) {
     DeepSeek("deepseek", "内置 DeepSeek", "已接入", "不落地容器，模型与推理都在应用内置引擎里", "DeepSeek"),
-    AiQyll("aiqyll", "AiQyll", "未接管", "交给 Alpine 容器、终端或远程主机执行", "AiQyll");
+    // 2.7 起终端页接了真实本机 shell，AiQyll 不再是整块空着 —— 但也只接管了
+    // 三件里的第一件（本机终端）。继续写「未接管」是漏报，写「已接入」是谎报。
+    AiQyll("aiqyll", "AiQyll", "部分接管", "本机终端已接管；Alpine 容器与远程主机未接", "AiQyll");
 
     val colors: List<Color>
         get() = when (this) {
@@ -230,6 +235,13 @@ fun QyraRoot(
     onConfigSave: (QyraConfig) -> Unit,
 ) {
     var drawerOpen by remember { mutableStateOf(false) }
+
+    // 终端实例挂在 QyraRoot 上而不是 TerminalScreen 里：切 Tab 会让 TerminalScreen
+    // 离开组合，实例要是跟着走，切回来历史就空了。
+    val context = LocalContext.current
+    val terminal = remember { QyraTerminal(File(context.filesDir, "terminal")) }
+    // 只有 Activity 销毁（整个 QyraRoot 离开组合）才 dispose：那会杀进程、关线程池。
+    DisposableEffect(terminal) { onDispose { terminal.dispose() } }
 
     // 壳层的提示通道（Snackbar）。会话列表接上 Dart 之后，"点了没反应"的假入口基本没了，
     // 但失败兜底（通道没接、Dart 抛异常）迟早要用一句实话交代，所以链路留着。
@@ -396,6 +408,7 @@ fun QyraRoot(
                     engine = engine,
                     tab = tab,
                     mode = mode,
+                    terminal = terminal,
                     sessions = sessions,
                     activeId = activeSessionId,
                     onOpenSession = { id ->
@@ -1436,6 +1449,8 @@ private fun TabContent(
     engine: FlutterEngine,
     tab: QyraTab,
     mode: QyraMode,
+    /** 终端实例由 QyraRoot 持有并透传：这一页离开组合时历史不能跟着丢。 */
+    terminal: QyraTerminal,
     sessions: List<QyraSessionItem>,
     activeId: String,
     onOpenSession: (String) -> Unit,
@@ -1462,7 +1477,7 @@ private fun TabContent(
             ) { t ->
                 when (t) {
                     QyraTab.Workspace -> WorkspaceScreen(mode = mode)
-                    QyraTab.Terminal -> TerminalScreen(mode = mode)
+                    QyraTab.Terminal -> TerminalScreen(mode = mode, terminal = terminal)
                     QyraTab.Sessions -> SessionsScreen(
                         mode = mode,
                         sessions = sessions,

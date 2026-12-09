@@ -12,8 +12,8 @@ android {
         applicationId = "com.qyra.ai"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "2.6.0"
+        versionCode = 9
+        versionName = "2.7.0"
     }
 
     // 现阶段用 debug keystore 给 release 签名：这是"可安装的分发包"，
@@ -74,4 +74,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.compose.ui:ui-tooling-preview")
+
+    testImplementation("junit:junit:4.13.2")
 }
