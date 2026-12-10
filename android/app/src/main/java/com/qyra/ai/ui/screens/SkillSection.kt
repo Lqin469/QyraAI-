@@ -63,6 +63,8 @@ internal fun SkillSection(
     skills: List<QyraSkill>,
     onSkillsSave: (List<QyraSkill>) -> Unit,
     onInsert: (QyraSkill) -> Unit,
+    /** 二级设置页里整页已经叫「技能」，卡内再写一遍标题会重复。 */
+    showHeader: Boolean = true,
 ) {
     val scheme = MaterialTheme.colorScheme
     val accent = mode.colors.last()
@@ -72,18 +74,27 @@ internal fun SkillSection(
     var creating by remember { mutableStateOf(false) }
 
     QyraCard {
-        Text(
-            text = "技能",
-            style = MaterialTheme.typography.titleMedium,
-            color = scheme.onSurface,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = "一段可复用的提示词。点「插入」把它填进对话输入框，改完再发。",
-            style = MaterialTheme.typography.bodySmall,
-            color = scheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(QyraTokens.GapSm))
+        if (showHeader) {
+            Text(
+                text = "技能",
+                style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurface,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "一段可复用的提示词。点「插入」把它填进对话输入框，改完再发。",
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(QyraTokens.GapSm))
+        } else {
+            Text(
+                text = "开关只决定它是否出现在可插入列表里；「插入」把正文填进对话输入框，改完再发。",
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(QyraTokens.GapSm))
+        }
 
         if (skills.isEmpty()) {
             Text(

@@ -81,6 +81,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -122,6 +123,7 @@ import com.qyra.ai.ui.config.QyraBalanceHub
 import com.qyra.ai.ui.config.QyraBalanceState
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.QyraModelOption
+import com.qyra.ai.ui.config.QyraPrompt
 import com.qyra.ai.ui.config.QyraSkill
 import com.qyra.ai.ui.config.modelLabel
 import com.qyra.ai.ui.screens.ConfigPanelOverlay
@@ -252,13 +254,24 @@ fun QyraRoot(
     /** 技能库（设置页里的「技能」段）。 */
     skills: List<QyraSkill>,
     onSkillsSave: (List<QyraSkill>) -> Unit,
+    /** 提示词片段库（设置页里的「提示词」页）。 */
+    prompts: List<QyraPrompt>,
+    onPromptsSave: (List<QyraPrompt>) -> Unit,
+    /** 终端命令超时（秒），改完对下一条命令生效。 */
+    terminalTimeout: Int,
+    onTerminalTimeoutChange: (Int) -> Unit,
 ) {
     var drawerOpen by remember { mutableStateOf(false) }
 
     // 终端实例挂在 QyraRoot 上而不是 TerminalScreen 里：切 Tab 会让 TerminalScreen
     // 离开组合，实例要是跟着走，切回来历史就空了。
     val context = LocalContext.current
-    val terminal = remember { QyraTerminal(File(context.filesDir, "terminal")) }
+    val terminal = remember {
+        QyraTerminal(File(context.filesDir, "terminal"), terminalTimeout.toLong())
+    }
+    // 超时改了就地更新，不重建实例：重建会丢掉终端历史与 cwd，而改一个数字
+    // 不该让用户已经跑过的命令全部消失。
+    SideEffect { terminal.timeoutSeconds = terminalTimeout.toLong() }
     // 只有 Activity 销毁（整个 QyraRoot 离开组合）才 dispose：那会杀进程、关线程池。
     DisposableEffect(terminal) { onDispose { terminal.dispose() } }
 
@@ -631,9 +644,7 @@ fun QyraRoot(
                             .fillMaxSize()
                             .windowInsetsPadding(WindowInsets.statusBars),
                     ) {
-                        SettingsHeader(mode = mode, onClose = { onPanelChange(null) })
                         SettingsScreen(
-                            dark = dark,
                             themeMode = themeMode,
                             onThemeModeChange = onThemeModeChange,
                             // 模式切换已搬到「模型与参数」面板，设置页只显示当前值。
@@ -650,6 +661,20 @@ fun QyraRoot(
                                 onPanelChange(null)
                                 onTabChange(QyraTab.Chat)
                             },
+                            prompts = prompts,
+                            onPromptsSave = onPromptsSave,
+                            onInsertPrompt = { prompt ->
+                                hostChannel.invokeMethod("insertText", prompt.body)
+                                onPanelChange(null)
+                                onTabChange(QyraTab.Chat)
+                            },
+                            terminalTimeout = terminalTimeout,
+                            onTerminalTimeoutChange = onTerminalTimeoutChange,
+                            onOpenTerminal = {
+                                onPanelChange(null)
+                                onTabChange(QyraTab.Terminal)
+                            },
+                            onClose = { onPanelChange(null) },
                         )
                     }
                 }
@@ -1689,75 +1714,6 @@ private fun TabContent(
     }
 }
 
-/** 设置覆盖页的头部：返回箭头 + 标题 + 模式徽标。 */
-@Composable
-private fun SettingsHeader(mode: QyraMode, onClose: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(
-                start = QyraTokens.GapSm,
-                end = QyraTokens.GapLg,
-                top = QyraTokens.GapXs,
-                bottom = QyraTokens.GapXs,
-            ),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onClose),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                contentDescription = "返回",
-                modifier = Modifier.size(21.dp),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
-        }
-        Spacer(Modifier.width(QyraTokens.GapXs))
-        QyraBrandMark(size = 22.dp)
-        Spacer(Modifier.width(QyraTokens.GapSm))
-        Text(
-            text = "设置",
-            fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(Modifier.weight(1f))
-        ModeBadge(mode = mode)
-    }
-}
-
-/** 模式徽标：渐变描边胶囊，左点右字。 */
-@Composable
-private fun ModeBadge(mode: QyraMode) {
-    Surface(
-        shape = CircleShape,
-        color = Color.Transparent,
-        border = androidx.compose.foundation.BorderStroke(1.dp, Brush.linearGradient(mode.colors)),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .background(brush = Brush.linearGradient(mode.colors), shape = CircleShape),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = mode.label,
-                fontFamily = MonoFont,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
 
 /** 字标：Qyra 实心 + AI 渐变。与 Flutter 侧 QyraWordmark 同构。 */
 @Composable

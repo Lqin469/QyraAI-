@@ -29,6 +29,9 @@ import com.qyra.ai.ui.QyraTab
 import com.qyra.ai.ui.config.QyraConfig
 import com.qyra.ai.ui.config.QyraConfigStore
 import com.qyra.ai.ui.config.QyraModels
+import com.qyra.ai.ui.config.QyraPrefsStore
+import com.qyra.ai.ui.config.QyraPrompt
+import com.qyra.ai.ui.config.QyraPromptStore
 import com.qyra.ai.ui.config.QyraSkill
 import com.qyra.ai.ui.config.QyraSkillStore
 import com.qyra.ai.ui.theme.QyraTheme
@@ -57,6 +60,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var hostChannel: MethodChannel
     private lateinit var configStore: QyraConfigStore
     private lateinit var skillStore: QyraSkillStore
+    private lateinit var promptStore: QyraPromptStore
+    private lateinit var prefsStore: QyraPrefsStore
 
     /**
      * 外观通道（宿主 → Dart）。
@@ -92,6 +97,17 @@ class MainActivity : ComponentActivity() {
      * 它要落盘、要在设置页关掉再打开之后仍然是同一份，而 remember 跟着组合走。
      */
     private val skillsState = mutableStateOf<List<QyraSkill>>(emptyList())
+
+    /** 提示词片段库（2.9.1）。理由同技能：要落盘，且关掉设置页再打开仍是同一份。 */
+    private val promptsState = mutableStateOf<List<QyraPrompt>>(emptyList())
+
+    /**
+     * 终端命令超时（秒）。
+     *
+     * 终端实例由 QyraRoot 持有，运行中改这个值不会重建实例（见那边的 SideEffect）：
+     * 重建会丢掉终端历史与工作目录。这里只负责持有与落盘。
+     */
+    private val terminalTimeoutState = mutableIntStateOf(QyraPrefsStore.DEFAULT_TIMEOUT)
 
     /** attachToActivity 需要的最小宿主实现：把本 Activity 交出去，卸载时不做额外动作。 */
     private val engineHost = object : ExclusiveAppComponent<Activity> {
@@ -187,6 +203,10 @@ class MainActivity : ComponentActivity() {
         configState.value = configStore.load()
         skillStore = QyraSkillStore(this)
         skillsState.value = skillStore.load()
+        promptStore = QyraPromptStore(this)
+        promptsState.value = promptStore.load()
+        prefsStore = QyraPrefsStore(this)
+        terminalTimeoutState.intValue = prefsStore.loadTerminalTimeout()
         modeState.value = configState.value.mode
         themeModeState.intValue = configStore.loadThemeMode()
 
@@ -314,6 +334,16 @@ class MainActivity : ComponentActivity() {
                     onSkillsSave = { next ->
                         skillsState.value = next
                         skillStore.save(next)
+                    },
+                    prompts = promptsState.value,
+                    onPromptsSave = { next ->
+                        promptsState.value = next
+                        promptStore.save(next)
+                    },
+                    terminalTimeout = terminalTimeoutState.intValue,
+                    onTerminalTimeoutChange = { next ->
+                        terminalTimeoutState.intValue = next
+                        prefsStore.saveTerminalTimeout(next)
                     },
                     onModelsSave = { models ->
                         // 顺序有讲究：先落盘（saveModels 内部会 install 到 QyraModels），

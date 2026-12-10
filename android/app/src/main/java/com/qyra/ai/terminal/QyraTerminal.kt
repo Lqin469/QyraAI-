@@ -21,7 +21,11 @@ import java.util.concurrent.atomic.AtomicLong
  * 线程纪律：快照只在主线程写（IO 线程一律 post 回来），这样 UI 永远看到
  * 自洽的一份数据，不用为并发读加锁。
  */
-class QyraTerminal(rootDir: File) {
+class QyraTerminal(
+    rootDir: File,
+    /** 单条命令的超时（秒）。可在运行中改：设置页改了立刻对下一条命令生效。 */
+    initialTimeoutSeconds: Long = DEFAULT_TIMEOUT,
+) {
 
     fun interface Listener {
         fun onChanged(snapshot: QyraTermSnapshot)
@@ -45,6 +49,10 @@ class QyraTerminal(rootDir: File) {
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "qyra-term-worker").apply { isDaemon = true }
     }
+
+    /** 超时可改：重建整个实例会丢掉终端历史与 cwd，改一个数不该付这个代价。 */
+    @Volatile
+    var timeoutSeconds: Long = initialTimeoutSeconds.coerceIn(MIN_TIMEOUT, MAX_TIMEOUT)
 
     @Volatile
     private var disposed = false
@@ -217,6 +225,8 @@ class QyraTerminal(rootDir: File) {
         val cwdAtStart = cwd
         var exit = 1
         var timedOut = false
+        // 提到 try 外：finally 里拼文案要用它。
+        var limit = timeoutSeconds
         var killed = false
         var failure: String? = null
         try {
@@ -253,7 +263,9 @@ class QyraTerminal(rootDir: File) {
             reader.isDaemon = true
             reader.start()
 
-            if (!proc.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            // 判断与 finally 里的文案必须用同一个值，否则用户会看到「超时 30 秒」
+            // 而实际是 20 秒被杀。所以 limit 在 try 之外只读一次快照。
+            if (!proc.waitFor(limit, TimeUnit.SECONDS)) {
                 timedOut = true
                 proc.destroyForcibly()
                 runCatching { proc.waitFor(2, TimeUnit.SECONDS) }
@@ -273,7 +285,7 @@ class QyraTerminal(rootDir: File) {
                     failure != null -> append(QyraTermKind.Error, "执行失败: $failure")
                     timedOut -> append(
                         QyraTermKind.Error,
-                        "超时 20 秒，已终止（可能是一条挂住的命令，或 `sleep` / `cat` 在等输入）",
+                        "超时 $limit 秒，已终止（可能是一条挂住的命令，或 `sleep` / `cat` 在等输入）",
                     )
                     killed -> append(QyraTermKind.Error, "已中断（退出码 -1）")
                     exit != 0 -> append(QyraTermKind.Error, "退出码 $exit")
@@ -359,7 +371,9 @@ class QyraTerminal(rootDir: File) {
         const val SHELL_PATH = "/system/bin/sh"
         const val SHELL_PATH_DIRS = "/system/bin:/system/xbin:/product/bin:/vendor/bin"
         const val WORKSPACE_DIR = "workspace"
-        const val TIMEOUT_SECONDS = 20L
+        const val DEFAULT_TIMEOUT = 20L
+        const val MIN_TIMEOUT = 5L
+        const val MAX_TIMEOUT = 600L
         const val BATCH_LINES = 40
         const val BATCH_MILLIS = 60L
     }

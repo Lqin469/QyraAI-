@@ -12,8 +12,8 @@ android {
         applicationId = "com.qyra.ai"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "2.9.0"
+        versionCode = 12
+        versionName = "2.9.1"
     }
 
     // 现阶段用 debug keystore 给 release 签名：这是"可安装的分发包"，
